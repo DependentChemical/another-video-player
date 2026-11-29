@@ -79,8 +79,8 @@ pub fn check(current: &str) -> Result<Option<Update>, Error> {
     }))
 }
 
-/// Downloads a package and starts a platform helper that replaces the app,
-/// then starts the new executable after this process exits.
+/// Downloads a package and starts the update helper that replaces the app,
+/// then exits this process so the helper can overwrite the files.
 ///
 /// `on_progress` is called with a fraction (0.0 to 1.0) as the download
 /// proceeds, or with 1.0 when done.
@@ -167,7 +167,7 @@ where
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for name in ["flatline", "tools/yt-dlp"] {
+        for name in ["flatline", "tools/yt-dlp", helper_name()] {
             let path = staging.join(name);
             if path.is_file() {
                 let mut permissions = std::fs::metadata(&path).map_err(io_error)?.permissions();
@@ -176,7 +176,10 @@ where
             }
         }
     }
-    let helper = write_helper(directory, &staging, &archive, executable)?;
+    let helper = helper_program(directory);
+    if !helper.is_file() {
+        return Err(Error::Io(format!("the update helper is missing at {}", helper.display())));
+    }
     app_logging::notice(format!(
         "starting the Flatline update helper: version={} helper={} staging={} executable={}",
         update.version,
@@ -184,84 +187,75 @@ where
         staging.display(),
         executable.display()
     ));
-    launch_helper(&helper)?;
+    launch_helper(&helper, directory, &staging, &archive, executable)?;
     Ok(())
 }
 
-fn write_helper(
+fn helper_name() -> &'static str {
+    if cfg!(windows) { "update-patcher.exe" } else { "update-patcher" }
+}
+
+fn helper_program(directory: &Path) -> PathBuf {
+    let beside = directory.join(helper_name());
+    if beside.is_file() {
+        return beside;
+    }
+    if let Ok(current) = std::env::current_exe()
+        && let Some(parent) = current.parent()
+    {
+        let candidate = parent.join(helper_name());
+        if candidate.is_file() {
+            return candidate;
+        }
+        if let Some(target) = parent.parent() {
+            for profile in ["debug", "release"] {
+                let candidate = target.join(profile).join(helper_name());
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    beside
+}
+
+fn relative_or_absolute(base: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(base).unwrap_or(path).to_path_buf()
+}
+
+fn launch_helper(
+    helper: &Path,
     directory: &Path,
     staging: &Path,
     archive: &Path,
     executable: &Path,
-) -> Result<PathBuf, Error> {
-    #[cfg(windows)]
-    let (path, body) = {
-        let path = directory.join(".flatline-update.cmd");
-        let body = format!(
-            "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset \"APP={}\"\r\nset \"STAGE={}\"\r\nset \"ARCHIVE={}\"\r\n:retry\r\nren \"{}\\flatline.exe\" \"flatline.exe.old\" >nul 2>&1\r\nif exist \"{}\\flatline.exe\" (\r\n  timeout /t 1 /nobreak >nul\r\n  goto retry\r\n)\r\nrobocopy \"{}\" \"{}\" /E /MOVE >nul\r\ndel \"{}\" >nul 2>&1\r\nstart \"\" \"{}\"\r\ntimeout /t 2 /nobreak >nul\r\ndel /f /q \"{}\\flatline.exe.old\" >nul 2>&1\r\nrmdir /s /q \"{}\" >nul 2>&1\r\ndel \"%~f0\"\r\n",
-            directory.display(),
-            staging.display(),
-            archive.display(),
-            directory.display(),
-            directory.display(),
-            directory.display(),
-            directory.display(),
-            archive.display(),
-            executable.display(),
-            directory.display(),
-            staging.display()
-        );
-        (path, body)
-    };
-    #[cfg(not(windows))]
-    let (path, body) = {
-        let path = directory.join(".flatline-update.sh");
-        let body = format!(
-            "#!/bin/sh\nif [ -f \"{}\" ]; then\r\n  mv -f \"{}\" \"{}.old\"\r\n  while [ -f \"{}\" ]; do sleep 1; done\r\nfi\r\ncp -R \"{}\"/. \"{}\"/\n\"{}\" &\nsleep 2\r\nrm -f \"{}.old\" \"{}\"\r\nrm -rf \"{}\"\r\nrm -- \"$0\"\n",
-            executable.display(),
-            executable.display(),
-            executable.display(),
-            executable.display(),
-            staging.display(),
-            directory.display(),
-            executable.display(),
-            executable.display(),
-            staging.display(),
-            archive.display()
-        );
-        (path, body)
-    };
-    std::fs::write(&path, body).map_err(io_error)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .map_err(io_error)?;
-    }
-    Ok(path)
-}
-
-#[cfg(windows)]
-fn launch_helper(path: &Path) -> Result<(), Error> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let script = path.to_string_lossy();
-    // cmd /C strips the first and last quote when the command starts with one,
-    // so wrap the quoted path in an extra pair.
-    let command = format!("\"\"{}\"\"", script);
-    std::process::Command::new("cmd")
-        .args(["/C", &command])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(std::process::Stdio::null())
+) -> Result<(), Error> {
+    let staging = relative_or_absolute(directory, staging);
+    let archive = relative_or_absolute(directory, archive);
+    let executable = relative_or_absolute(directory, executable);
+    let pid = std::process::id().to_string();
+    let mut command = std::process::Command::new(helper);
+    command
+        .arg("--pid")
+        .arg(pid)
+        .arg("--staging")
+        .arg(&staging)
+        .arg("--archive")
+        .arg(&archive)
+        .arg("--executable")
+        .arg(&executable)
+        .current_dir(directory)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(io_error)?;
-    std::process::exit(0)
-}
-#[cfg(not(windows))]
-fn launch_helper(path: &Path) -> Result<(), Error> {
-    std::process::Command::new("sh").arg(path).spawn().map_err(io_error)?;
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    command.spawn().map_err(io_error)?;
     std::process::exit(0)
 }
 

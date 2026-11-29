@@ -31,6 +31,13 @@ pub fn package() -> Result<PathBuf, String> {
                 .to_string(),
         );
     }
+    let update_helper = root.join("target").join("release").join(update_helper_name());
+    if !update_helper.is_file() {
+        return Err(
+            "there is no release build of the update helper yet; run `cargo xtask build` first"
+                .to_string(),
+        );
+    }
 
     let distribution = root.join("dist");
     let staging = distribution
@@ -46,6 +53,9 @@ pub fn package() -> Result<PathBuf, String> {
 
     // The sign-in helper used for cookie refresh on supported sites.
     copy(&session_helper, &staging.join(session_helper_name()))?;
+
+    // The update helper that replaces the app after an update is downloaded.
+    copy(&update_helper, &staging.join(update_helper_name()))?;
 
     // The mpv runtime has to sit next to the executable: the loader searches
     // the directory of the executable, not a subdirectory of it.
@@ -156,6 +166,11 @@ fn copy_ytdlp(staging: &Path, platform: Platform) -> Result<(), String> {
 /// The name of the sign-in helper on this platform.
 fn session_helper_name() -> &'static str {
     if cfg!(windows) { "flatline-session.exe" } else { "flatline-session" }
+}
+
+/// The name of the update helper on this platform.
+fn update_helper_name() -> &'static str {
+    if cfg!(windows) { "update-patcher.exe" } else { "update-patcher" }
 }
 
 /// Puts a Deno runtime next to the player.

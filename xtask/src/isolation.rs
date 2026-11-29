@@ -24,6 +24,7 @@ const RULES: &[(&str, &[&str])] = &[
     ("ui-kit", &["app-logging"]),
     ("ytdlp-tool", &["app-logging", "media-model"]),
     ("updater", &["app-logging"]),
+    ("update-patcher", &[]),
     ("source-twitch", &["media-model", "web-session"]),
     ("source-youtube", &["media-model", "web-session"]),
     ("stream-resolver", &["app-logging", "media-model", "ytdlp-tool"]),
