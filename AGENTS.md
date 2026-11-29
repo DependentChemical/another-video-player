@@ -94,7 +94,7 @@ The ladder:
 | Layer | Crates | May depend on |
 | --- | --- | --- |
 | 0 — foundation | `app-logging`, `media-model` | nothing |
-| 1 — capabilities | `database`, `image-process`, `library`, `playback-engine`, `settings`, `stream-resolver`, `storyboard`, `ui-kit`, `updater`, `web-session`, `ytdlp-tool`, `source-youtube`, `source-twitch` | `app-logging`, plus `database`/`media-model`/`image-process`/`web-session` where needed |
+| 1 — capabilities | `database`, `image-process`, `library`, `playback-engine`, `settings`, `stream-resolver`, `storyboard`, `ui-kit`, `updater`, `update-patcher`, `web-session`, `ytdlp-tool`, `source-youtube`, `source-twitch` | `app-logging`, plus `database`/`media-model`/`image-process`/`web-session` where needed |
 | 2 — adapter | `video-surface`, `web-session-view` | one capability each, plus `app-logging` and source plugins where needed |
 | 3 — composition root | `app-core` | everything |
 
@@ -111,6 +111,11 @@ user in belongs to the sign-in capability, but it can only be created inside
 an event loop of its own. It therefore lives in its own program
 (`flatline-session`), and the player only starts it — it never links the
 browser into the player.
+
+`update-patcher` follows the same helper pattern: the player downloads and
+stages an update, then starts the helper and exits. The helper waits for the
+player process to close, copies staged files over the app directory, removes
+temporary files, and relaunches the player.
 
 When you add a crate, put it on the ladder and extend the table in
 `xtask/src/isolation.rs` in the same change. The checker reads the real
@@ -173,6 +178,7 @@ This sequence mirrors the `dev-test` workflow and the release build pipeline.
 - `crates/stream-resolver` — turns a URL into a catalog of streams and
   decides which streams to play.
 - `crates/updater` — checks for a newer Flatline release and installs it.
+- `crates/update-patcher` — the `update-patcher` helper: applies a staged update after Flatline exits and relaunches it.
 - `crates/ytdlp-tool` — finds, installs and updates the `yt-dlp` executable,
   and provisions the Deno runtime that solves the EJS challenges next to it.
 - `crates/storyboard` — cuts preview images out of a media with `ffmpeg`.

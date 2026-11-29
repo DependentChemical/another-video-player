@@ -12,6 +12,31 @@ export component SourceColumn inherits Rectangle {
     in property <string> selected: "";
     callback picked(string);
 
+    private property <length> row-height: 44px;
+    private property <length> row-spacing: 2px;
+    private property <length> content-padding: 4px;
+
+    function scroll-to-selected() {
+        root.pending-scroll-index = -1;
+        root.scroll-attempts = 0;
+        if root.selected == "" {
+            return;
+        }
+        scroll-timer.running = true;
+    }
+
+    init => {
+        root.scroll-to-selected();
+    }
+
+    changed selected => {
+        root.scroll-to-selected();
+    }
+
+    changed items => {
+        root.scroll-to-selected();
+    }
+
     background: transparent;
 
     VerticalLayout {
@@ -33,10 +58,10 @@ export component SourceColumn inherits Rectangle {
             background: Theme.elevated;
             clip: true;
 
-            ScrollView {
+            scroll-view := ScrollView {
                 VerticalLayout {
-                    padding: 4px;
-                    spacing: 2px;
+                    padding: root.content-padding;
+                    spacing: root.row-spacing;
 
                     if root.items.length == 0: Text {
                         height: 36px;
@@ -47,12 +72,27 @@ export component SourceColumn inherits Rectangle {
                         horizontal-alignment: center;
                     }
 
-                    for item in root.items: Rectangle {
-                        height: 44px;
+                    for item[idx] in root.items: Rectangle {
+                        property <bool> is-selected: root.selected == item.id;
+                        height: root.row-height;
                         border-radius: 4px;
                         background: touch.pressed
                             ? Theme.border
-                            : (touch.has-hover ? Theme.border : (root.selected == item.id ? #4c8bf540 : transparent));
+                            : (touch.has-hover ? Theme.border : (self.is-selected ? #4c8bf540 : transparent));
+
+                        changed is-selected => {
+                            if self.is-selected {
+                                root.pending-scroll-index = idx;
+                                root.scroll-attempts = 0;
+                                scroll-timer.running = true;
+                            }
+                        }
+
+                        init => {
+                            if self.is-selected {
+                                root.pending-scroll-index = idx;
+                            }
+                        }
 
                         VerticalLayout {
                             padding-left: 8px;
@@ -88,6 +128,33 @@ export component SourceColumn inherits Rectangle {
                     }
                 }
             }
+        }
+    }
+
+    private property <int> pending-scroll-index: -1;
+
+    private property <int> scroll-attempts: 0;
+
+    scroll-timer := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            if root.pending-scroll-index < 0 || root.selected == "" {
+                if root.scroll-attempts < 10 && root.selected != "" {
+                    root.scroll-attempts += 1;
+                    self.running = true;
+                } else {
+                    self.running = false;
+                }
+                return;
+            }
+            self.running = false;
+            root.scroll-attempts = 0;
+            let row-top = root.content-padding + root.pending-scroll-index * (root.row-height + root.row-spacing);
+            let visible-height = scroll-view.visible-height;
+            let target = -max(0px, row-top - max(0px, (visible-height - root.row-height) / 2));
+            let min-y = min(0px, visible-height - scroll-view.content-height);
+            scroll-view.content-y = clamp(target, min-y, 0px);
         }
     }
 }

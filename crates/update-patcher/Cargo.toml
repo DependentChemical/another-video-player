@@ -1,0 +1,17 @@
+﻿[package]
+name = "update-patcher"
+description = "Applies a staged Flatline update after the player exits."
+version = "0.4.81"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+# Layer 1 helper: a small standalone program that replaces the app files.
+# No internal workspace dependencies so it can run even when the app is broken.
+
+[dependencies]
+
+[[bin]]
+name = "update-patcher"
+path = "src/main.rs"

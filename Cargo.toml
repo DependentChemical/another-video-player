@@ -17,6 +17,7 @@ members = [
     "crates/web-session-view",
     "crates/ytdlp-tool",
     "crates/updater",
+    "crates/update-patcher",
     "crates/sources/source-youtube",
     "crates/sources/source-twitch",
     "xtask",

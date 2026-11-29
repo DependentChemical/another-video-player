@@ -75,6 +75,7 @@ pub fn parse_video(video: yt_dlp::model::Video) -> Result<MediaSource, Error> {
                 file_size,
                 has_audio: has_audio || unknown,
                 protocol: protocol.clone(),
+                language: format.language.clone(),
                 note: note.clone(),
                 http_headers: http_headers.clone(),
                 cookies: None,
