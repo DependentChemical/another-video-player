@@ -25,6 +25,10 @@ export component SourceColumn inherits Rectangle {
         scroll-timer.running = true;
     }
 
+    function clamped-scroll(y: length) -> length {
+        return clamp(y, min(0px, scroll-view.visible-height - scroll-view.content-height), 0px);
+    }
+
     init => {
         root.scroll-to-selected();
     }
@@ -59,6 +63,10 @@ export component SourceColumn inherits Rectangle {
             clip: true;
 
             scroll-view := ScrollView {
+                changed visible-height => {
+                    scroll-view.content-y = root.clamped-scroll(scroll-view.content-y);
+                }
+
                 VerticalLayout {
                     padding: root.content-padding;
                     spacing: root.row-spacing;
@@ -153,8 +161,7 @@ export component SourceColumn inherits Rectangle {
             let row-top = root.content-padding + root.pending-scroll-index * (root.row-height + root.row-spacing);
             let visible-height = scroll-view.visible-height;
             let target = -max(0px, row-top - max(0px, (visible-height - root.row-height) / 2));
-            let min-y = min(0px, visible-height - scroll-view.content-height);
-            scroll-view.content-y = clamp(target, min-y, 0px);
+            scroll-view.content-y = root.clamped-scroll(target);
         }
     }
 }
