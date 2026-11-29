@@ -1313,10 +1313,13 @@ fn drain_engine_events(app: &App, loading: &mut Loading) {
                 } else if reason == EndReason::Error {
                     // Schedule a retry for playback errors
                     if let Some(url) = app.current_url() {
-                        app.handle_playback_error(
+                        let stale_reresolve = app.handle_playback_error(
                             url,
                             failure.unwrap_or_else(|| "playback failed".to_string()),
                         );
+                        if stale_reresolve {
+                            loading.resolve_started();
+                        }
                     }
                 }
             }
