@@ -4038,8 +4038,11 @@ fn source_lists(source: &MediaSource) -> SourceLists {
         if stream.width.is_none() && stream.height.is_none() {
             continue;
         }
-        let item =
-            SourceOption::new(stream.format_id.clone(), video_label(stream), video_detail(stream));
+        let item = SourceOption::new(
+            stream.format_id.clone(),
+            video_label(stream),
+            video_detail(stream, source),
+        );
         if stream.has_audio {
             muxed.push(item);
         } else {
@@ -4135,7 +4138,7 @@ fn video_label(stream: &media_model::VideoStream) -> String {
 }
 
 /// The supporting line of a video stream.
-fn video_detail(stream: &media_model::VideoStream) -> String {
+fn video_detail(stream: &media_model::VideoStream, source: &MediaSource) -> String {
     let mut parts = Vec::new();
     if let (Some(width), Some(height)) = (stream.width, stream.height) {
         parts.push(format!("{width}×{height}"));
@@ -4146,7 +4149,11 @@ fn video_detail(stream: &media_model::VideoStream) -> String {
         parts.push(format!("{} fps", fps.round() as u64));
     }
     if stream.has_audio {
-        parts.push("muxed".to_string());
+        if is_youtube_source(source) {
+            parts.push(stream_language_label(stream).unwrap_or_else(|| "muxed".to_string()));
+        } else {
+            parts.push("muxed".to_string());
+        }
     }
     if let Some(bitrate) = stream.total_bitrate {
         parts.push(format_bitrate(bitrate));
@@ -4185,6 +4192,20 @@ fn audio_detail(stream: &media_model::AudioStream) -> String {
     }
     parts.push(stream.format_id.clone());
     parts.join(" · ")
+}
+
+fn is_youtube_source(source: &MediaSource) -> bool {
+    source.extractor.as_deref().is_some_and(|extractor| extractor.eq_ignore_ascii_case("youtube"))
+        || source.webpage_url.as_deref().is_some_and(source_youtube::matches_url)
+}
+
+fn stream_language_label(stream: &media_model::VideoStream) -> Option<String> {
+    stream
+        .language
+        .as_deref()
+        .filter(|language| !language.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| stream.note.as_deref().filter(|note| !note.is_empty()).map(ToString::to_string))
 }
 
 /// Turns a bitrate in kilobits per second into a human line.
@@ -4491,6 +4512,7 @@ mod tests {
             file_size: None,
             has_audio,
             protocol: None,
+            language: None,
             note: None,
             http_headers: None,
             cookies: None,

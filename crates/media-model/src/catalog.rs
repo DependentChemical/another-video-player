@@ -90,6 +90,9 @@ pub struct VideoStream {
     /// Transport protocol, e.g. `https` or `m3u8_native`.
     #[serde(default)]
     pub protocol: Option<String>,
+    /// Language tag, when the extractor reports one.
+    #[serde(default)]
+    pub language: Option<String>,
     /// Human readable note from the extractor, e.g. `1080p`.
     #[serde(default)]
     pub note: Option<String>,
