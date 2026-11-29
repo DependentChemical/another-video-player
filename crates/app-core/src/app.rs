@@ -2751,7 +2751,7 @@ impl App {
     }
 
     /// Handles a playback error by scheduling a retry.
-    pub fn handle_playback_error(&self, url: String, error: String) {
+    pub fn handle_playback_error(&self, url: String, error: String) -> bool {
         self.notify_tool_update_if_needed(&error);
         if is_stale_source_error(&error) {
             app_logging::warning(format!(
@@ -2770,11 +2770,15 @@ impl App {
                 state.pending_restore = PendingRestore::default();
             }
             drop(state);
+            let _ = self.outbox.lock().map(|sender| {
+                sender.send(Box::new(Message::Toast("Gathering new sources for video".to_string())))
+            });
             let epoch = self.ytdlp_epoch.load(Ordering::SeqCst);
             self.resolve_play_with_epoch(url, epoch, PlaybackReason::Retry);
-            return;
+            return true;
         }
         self.schedule_retry(url, RetryErrorKind::Playback, RetryKind::Playback, error);
+        false
     }
 
     /// Handles a source selection error by scheduling a retry with fresh resolution.
