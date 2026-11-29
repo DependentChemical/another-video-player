@@ -46,12 +46,8 @@ const TOAST_ELLIPSIS: char = '\u{2026}';
 /// How often expired toasts are swept away.
 const TOAST_SWEEP: Duration = Duration::from_millis(500);
 
-/// The vertical distance between the tops of two queue rows.
-///
-/// It mirrors `row-step` in `QueueDialog.slint` (a 76px row plus the 4px
-/// spacing between rows) and is used to scroll the current entry to the top
-/// when the queue opens.
-const QUEUE_ROW_STEP: f32 = 80.0;
+// Queue scroll positioning is handled by QueueDialog.slint so it can clamp to
+// the current viewport and keep the active row visible within bounds.
 
 /// Every script fontique knows, so a fallback can be reached from any run.
 ///
@@ -821,14 +817,11 @@ impl PlayerUi {
             entries.iter().position(|entry| entry.current).map_or(-1, |index| index as i32);
         self.window.set_queue_current_id(current_id);
         self.window.set_queue_current_index(current_index);
-        // Scroll the current entry into view the first time the queue opens,
-        // but keep the scroll position on the refreshes that follow a drag.
+        // Scroll position is managed by the dialog itself: on open it centers the
+        // current entry within bounds, while refreshes keep the user's scroll.
         if !already_open {
             self.window.set_queue_long_press_index(-1);
             self.window.set_queue_drag_pointer_y(0.0);
-            if current_index >= 0 {
-                self.window.set_queue_content_y(-(current_index as f32 * QUEUE_ROW_STEP));
-            }
         }
         self.window.set_queue_open(true);
     }

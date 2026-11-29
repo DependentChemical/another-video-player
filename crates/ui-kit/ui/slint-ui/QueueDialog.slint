@@ -54,6 +54,7 @@ export component QueueDialog inherits Rectangle {
     // The fixed height of a queue row. It accommodates up to two wrapped
     // title lines and one uploader line, with overflow truncated.
     private property <length> row-height: 76px;
+    private property <bool> scroll-to-current-pending: false;
 
     // The row the pointer would drop onto, in the list's content space. The
     // pointer is stored in window coordinates, so subtract the content
@@ -71,15 +72,40 @@ export component QueueDialog inherits Rectangle {
         root.auto-scroll();
     }
 
-    background: #00000088;
-
     changed open => {
         if !self.open {
             self.menu-open = false;
             self.picker-open = false;
             self.picker-moves = false;
+            self.scroll-to-current-pending = false;
+        } else {
+            self.scroll-to-current-pending = true;
+            self.scroll-to-current();
         }
     }
+
+    changed current-index => {
+        if self.open {
+            self.scroll-to-current-pending = true;
+            self.scroll-to-current();
+        }
+    }
+
+    changed items => {
+        if self.open && self.scroll-to-current-pending {
+            self.scroll-to-current();
+        }
+        root.queue-content-y = root.clamped-scroll(root.queue-content-y);
+    }
+
+    changed queue-content-y => {
+        let clamped = root.clamped-scroll(root.queue-content-y);
+        if clamped != root.queue-content-y {
+            root.queue-content-y = clamped;
+        }
+    }
+
+    background: #00000088;
 
     TouchArea {
         clicked => {
@@ -131,6 +157,13 @@ export component QueueDialog inherits Rectangle {
                 vertical-stretch: 1;
                 content-y <=> queue-content-y;
                 visible: root.items.length > 0;
+
+                changed visible-height => {
+                    if root.scroll-to-current-pending {
+                        root.scroll-to-current();
+                    }
+                    root.queue-content-y = root.clamped-scroll(root.queue-content-y);
+                }
 
                 VerticalLayout {
                     spacing: root.row-spacing;
@@ -638,6 +671,32 @@ export component QueueDialog inherits Rectangle {
         }
     }
 
+    function min-scroll() -> length {
+        return min(0px, scroll-view.visible-height - scroll-view.content-height);
+    }
+
+    function clamped-scroll(y: length) -> length {
+        return clamp(y, root.min-scroll(), 0px);
+    }
+
+    function scroll-to-current() {
+        if root.current-index < 0 || root.items.length <= 0 {
+            return;
+        }
+        let visible-height = scroll-view.visible-height;
+        let content-height = scroll-view.content-height;
+        if visible-height <= 0px || content-height <= 0px {
+            return;
+        }
+        let row-top = root.current-index * root.row-step;
+        let centered = -max(0px, row-top - max(0px, (visible-height - root.row-height) / 2));
+        let target = root.clamped-scroll(centered);
+        root.queue-content-y = target;
+        if root.clamped-scroll(centered) == target {
+            root.scroll-to-current-pending = false;
+        }
+    }
+
     // Scroll the list while a row is dragged towards the top or bottom of the
     // visible area. The step grows with the square of the distance past the
     // trigger edge, so the farther the pointer is pushed the faster it scrolls.
@@ -647,7 +706,7 @@ export component QueueDialog inherits Rectangle {
         if root.long-press-index < 0 {
             return;
         }
-        let viewport-height = scroll-view.height;
+        let viewport-height = scroll-view.visible-height;
         if viewport-height <= 0px {
             return;
         }
@@ -655,16 +714,16 @@ export component QueueDialog inherits Rectangle {
         // A trigger band on each side, at most a third of the viewport.
         let threshold = min(viewport-height / 3, 96px);
         let step = max(8px, viewport-height * 0.06);
-        let lowest = min(viewport-height - scroll-view.content-height, 0px);
+        let lowest = root.min-scroll();
 
         if pointer < threshold && root.queue-content-y < 0px {
             let t = clamp((threshold - pointer) / threshold, 0.0, 1.0);
-            root.queue-content-y = min(0px, root.queue-content-y + step * t * t);
+            root.queue-content-y = root.clamped-scroll(root.queue-content-y + step * t * t);
         }
 
         if pointer > viewport-height - threshold && root.queue-content-y > lowest {
             let t = clamp((pointer - (viewport-height - threshold)) / threshold, 0.0, 1.0);
-            root.queue-content-y = max(lowest, root.queue-content-y - step * t * t);
+            root.queue-content-y = root.clamped-scroll(root.queue-content-y - step * t * t);
         }
     }
 
