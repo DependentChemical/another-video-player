@@ -15,14 +15,59 @@ export component SourceColumn inherits Rectangle {
     private property <length> row-height: 44px;
     private property <length> row-spacing: 2px;
     private property <length> content-padding: 4px;
+    private property <bool> scroll-to-selected-pending: false;
+    private property <int> pending-scroll-index: -1;
+    private property <int> scroll-attempts: 0;
 
-    function scroll-to-selected() {
-        root.pending-scroll-index = -1;
-        root.scroll-attempts = 0;
-        if root.selected == "" {
+    function expected-content-height() -> length {
+        return root.items.length <= 0
+            ? 0px
+            : 2 * root.content-padding + root.items.length * root.row-height
+                + (root.items.length - 1) * root.row-spacing;
+    }
+
+    function request-scroll-to-selected() {
+        if root.selected == "" || root.items.length <= 0 {
+            root.scroll-to-selected-pending = false;
+            root.scroll-attempts = 0;
+            scroll-timer.running = false;
             return;
         }
-        scroll-timer.running = true;
+        root.scroll-to-selected-pending = true;
+        root.scroll-attempts = 0;
+        root.apply-scroll-to-selected(false);
+        if root.scroll-to-selected-pending {
+            scroll-timer.running = true;
+        }
+    }
+
+    // Center the selected row in the viewport when possible, waiting until
+    // both the row index and full ScrollView content height are ready.
+    function apply-scroll-to-selected(force: bool) {
+        if root.selected == "" || root.items.length <= 0 {
+            root.scroll-to-selected-pending = false;
+            scroll-timer.running = false;
+            return;
+        }
+        if root.pending-scroll-index < 0
+            || root.pending-scroll-index >= root.items.length
+            || root.items[root.pending-scroll-index].id != root.selected {
+            return;
+        }
+        let visible-height = scroll-view.visible-height;
+        let content-height = scroll-view.content-height;
+        if visible-height <= 0px || content-height <= 0px {
+            return;
+        }
+        if !force && content-height < root.expected-content-height() - 1px {
+            return;
+        }
+        let row-top = root.content-padding
+            + root.pending-scroll-index * (root.row-height + root.row-spacing);
+        let target = -max(0px, row-top - max(0px, (visible-height - root.row-height) / 2));
+        scroll-view.content-y = root.clamped-scroll(target);
+        root.scroll-to-selected-pending = false;
+        scroll-timer.running = false;
     }
 
     function clamped-scroll(y: length) -> length {
@@ -30,15 +75,18 @@ export component SourceColumn inherits Rectangle {
     }
 
     init => {
-        root.scroll-to-selected();
+        root.request-scroll-to-selected();
     }
 
     changed selected => {
-        root.scroll-to-selected();
+        if root.selected == "" {
+            root.pending-scroll-index = -1;
+        }
+        root.request-scroll-to-selected();
     }
 
     changed items => {
-        root.scroll-to-selected();
+        root.request-scroll-to-selected();
     }
 
     background: transparent;
@@ -64,7 +112,19 @@ export component SourceColumn inherits Rectangle {
 
             scroll-view := ScrollView {
                 changed visible-height => {
-                    scroll-view.content-y = root.clamped-scroll(scroll-view.content-y);
+                    if root.scroll-to-selected-pending {
+                        root.apply-scroll-to-selected(false);
+                    } else {
+                        scroll-view.content-y = root.clamped-scroll(scroll-view.content-y);
+                    }
+                }
+
+                changed content-height => {
+                    if root.scroll-to-selected-pending {
+                        root.apply-scroll-to-selected(false);
+                    } else {
+                        scroll-view.content-y = root.clamped-scroll(scroll-view.content-y);
+                    }
                 }
 
                 VerticalLayout {
@@ -91,14 +151,16 @@ export component SourceColumn inherits Rectangle {
                         changed is-selected => {
                             if self.is-selected {
                                 root.pending-scroll-index = idx;
-                                root.scroll-attempts = 0;
-                                scroll-timer.running = true;
+                                root.request-scroll-to-selected();
                             }
                         }
 
                         init => {
                             if self.is-selected {
                                 root.pending-scroll-index = idx;
+                                if root.scroll-to-selected-pending {
+                                    root.apply-scroll-to-selected(false);
+                                }
                             }
                         }
 
@@ -139,29 +201,21 @@ export component SourceColumn inherits Rectangle {
         }
     }
 
-    private property <int> pending-scroll-index: -1;
-
-    private property <int> scroll-attempts: 0;
-
     scroll-timer := Timer {
         interval: 16ms;
         running: false;
         triggered => {
-            if root.pending-scroll-index < 0 || root.selected == "" {
-                if root.scroll-attempts < 10 && root.selected != "" {
-                    root.scroll-attempts += 1;
-                    self.running = true;
-                } else {
-                    self.running = false;
-                }
+            if !root.scroll-to-selected-pending {
+                self.running = false;
                 return;
             }
-            self.running = false;
-            root.scroll-attempts = 0;
-            let row-top = root.content-padding + root.pending-scroll-index * (root.row-height + root.row-spacing);
-            let visible-height = scroll-view.visible-height;
-            let target = -max(0px, row-top - max(0px, (visible-height - root.row-height) / 2));
-            scroll-view.content-y = root.clamped-scroll(target);
+            root.scroll-attempts += 1;
+            let force = root.scroll-attempts >= 20;
+            root.apply-scroll-to-selected(force);
+            if force {
+                root.scroll-to-selected-pending = false;
+                self.running = false;
+            }
         }
     }
 }
