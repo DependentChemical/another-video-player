@@ -117,6 +117,7 @@ export component MainWindow inherits Window {
     in property <int> queue-current-id: -1;
     in property <int> queue-long-press-index: -1;
     in-out property <length> queue-content-y: 0px;
+    in property <int> queue-scroll-request: 0;
     in-out property <length> queue-drag-pointer-y: 0px;
     in-out property <bool> queue-drag-scroll-tick: false;
     in-out property <bool> history-open: false;
@@ -430,6 +431,7 @@ export component MainWindow inherits Window {
         in-playlist: root.queue-in-playlist;
         playlists: root.playlist-items;
         queue-content-y <=> root.queue-content-y;
+        scroll-request: root.queue-scroll-request;
         drag-pointer-y <=> root.queue-drag-pointer-y;
         drag-scroll-tick: root.queue-drag-scroll-tick;
         open <=> root.queue-open;
