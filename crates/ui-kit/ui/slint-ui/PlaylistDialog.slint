@@ -1,8 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import {
-    ArrowDownIcon, ArrowUpIcon, CloseButton, FlatButton, PlayIcon, SortButton,
-    SortByAlphaIcon, SortByAlphaReversedIcon
+    CloseButton, FlatButton, PlayIcon, SortButton
 } from "../widgets.slint";
 import { PlaylistItem } from "types.slint";
 
@@ -12,8 +11,7 @@ import { PlaylistItem } from "types.slint";
 // always the same interaction whether it is built in or user created.
 //
 // The order of the list is the one the user asked for last time. The button
-// in the upper right corner opens a menu with the four orders, and the mark
-// on the button tells which one is in use.
+// in the upper right corner opens a menu with the four orders.
 export component PlaylistDialog inherits Rectangle {
     in-out property <bool> open: false;
     in property <[PlaylistItem]> items: [];
@@ -212,14 +210,8 @@ export component PlaylistDialog inherits Rectangle {
                             spacing: 10px;
                             cross-axis-alignment: center;
 
-                            SortByAlphaIcon {
-                                width: 16px;
-                                height: 16px;
-                                ink: root.sort == "name_asc" ? Theme.accent : Theme.muted;
-                            }
-
                             Text {
-                                text: "Sort by Name";
+                                text: "Sort by Name (Asc)";
                                 color: Theme.fg;
                                 font-size: 13px;
                                 vertical-alignment: center;
@@ -248,14 +240,8 @@ export component PlaylistDialog inherits Rectangle {
                             spacing: 10px;
                             cross-axis-alignment: center;
 
-                            SortByAlphaReversedIcon {
-                                width: 16px;
-                                height: 16px;
-                                ink: root.sort == "name_desc" ? Theme.accent : Theme.muted;
-                            }
-
                             Text {
-                                text: "Sort by Name";
+                                text: "Sort by Name (Desc)";
                                 color: Theme.fg;
                                 font-size: 13px;
                                 vertical-alignment: center;
@@ -267,42 +253,6 @@ export component PlaylistDialog inherits Rectangle {
                                 root.sort = "name_desc";
                                 root.sort-menu-open = false;
                                 root.sort-selected("name_desc");
-                            }
-                        }
-                    }
-
-                    modified-desc := Rectangle {
-                        height: 34px;
-                        border-radius: 6px;
-                        background: modified-desc-touch.pressed
-                            ? Theme.elevated
-                            : (modified-desc-touch.has-hover ? #ffffff14 : transparent);
-
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 10px;
-                            cross-axis-alignment: center;
-
-                            ArrowDownIcon {
-                                width: 16px;
-                                height: 16px;
-                                ink: root.sort == "modified_desc" ? Theme.accent : Theme.muted;
-                            }
-
-                            Text {
-                                text: "Sort by Modified";
-                                color: Theme.fg;
-                                font-size: 13px;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        modified-desc-touch := TouchArea {
-                            clicked => {
-                                root.sort = "modified_desc";
-                                root.sort-menu-open = false;
-                                root.sort-selected("modified_desc");
                             }
                         }
                     }
@@ -320,14 +270,8 @@ export component PlaylistDialog inherits Rectangle {
                             spacing: 10px;
                             cross-axis-alignment: center;
 
-                            ArrowUpIcon {
-                                width: 16px;
-                                height: 16px;
-                                ink: root.sort == "modified_asc" ? Theme.accent : Theme.muted;
-                            }
-
                             Text {
-                                text: "Sort by Modified";
+                                text: "Sort by Modified (Asc)";
                                 color: Theme.fg;
                                 font-size: 13px;
                                 vertical-alignment: center;
@@ -339,6 +283,36 @@ export component PlaylistDialog inherits Rectangle {
                                 root.sort = "modified_asc";
                                 root.sort-menu-open = false;
                                 root.sort-selected("modified_asc");
+                            }
+                        }
+                    }
+
+                    modified-desc := Rectangle {
+                        height: 34px;
+                        border-radius: 6px;
+                        background: modified-desc-touch.pressed
+                            ? Theme.elevated
+                            : (modified-desc-touch.has-hover ? #ffffff14 : transparent);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+
+                            Text {
+                                text: "Sort by Modified (Desc)";
+                                color: Theme.fg;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        modified-desc-touch := TouchArea {
+                            clicked => {
+                                root.sort = "modified_desc";
+                                root.sort-menu-open = false;
+                                root.sort-selected("modified_desc");
                             }
                         }
                     }
