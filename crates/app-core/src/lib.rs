@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use settings::Settings;
 
-pub use app::{App, Loaded, Message, PlaybackReason};
+pub use app::{App, Loaded, Message, PlaybackReason, WindowState};
 pub use paths::AppPaths;
 pub use shell::Shell;
 pub use timeline::{LIVE_BUFFER, LIVE_WINDOW, LiveAxis, Timeline};

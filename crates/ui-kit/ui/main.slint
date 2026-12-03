@@ -117,6 +117,7 @@ export component MainWindow inherits Window {
     in property <int> queue-current-id: -1;
     in property <int> queue-long-press-index: -1;
     in-out property <length> queue-content-y: 0px;
+    in property <int> queue-scroll-request: 0;
     in-out property <length> queue-drag-pointer-y: 0px;
     in-out property <bool> queue-drag-scroll-tick: false;
     in-out property <bool> history-open: false;
@@ -124,6 +125,9 @@ export component MainWindow inherits Window {
     // The playlist list and the name dialog that opens over it.
     in-out property <bool> playlists-open: false;
     in property <[PlaylistItem]> playlist-items: [];
+    // The order the playlist list is shown in: "name_asc", "name_desc",
+    // "modified_desc" or "modified_asc".
+    in-out property <string> playlist-sort: "name_asc";
     in-out property <bool> create-playlist-open: false;
     in-out property <string> create-playlist-duplicate: "";
     // Whether the pending dialog belongs to a user playlist.
@@ -156,6 +160,7 @@ export component MainWindow inherits Window {
     callback queue-requested();
     callback playlists-requested();
     callback playlist-selected(string);
+    callback playlist-sort-selected(string);
     callback create-playlist(string);
     callback confirm-create-playlist(string);
     callback create-playlist-dismissed();
@@ -430,6 +435,7 @@ export component MainWindow inherits Window {
         in-playlist: root.queue-in-playlist;
         playlists: root.playlist-items;
         queue-content-y <=> root.queue-content-y;
+        scroll-request: root.queue-scroll-request;
         drag-pointer-y <=> root.queue-drag-pointer-y;
         drag-scroll-tick: root.queue-drag-scroll-tick;
         open <=> root.queue-open;
@@ -462,9 +468,11 @@ export component MainWindow inherits Window {
         width: parent.width;
         height: parent.height;
         items: root.playlist-items;
+        sort <=> root.playlist-sort;
         open <=> root.playlists-open;
         playlist-selected(id) => { root.playlist-selected(id); }
         create-requested => { root.create-playlist-open = true; }
+        sort-selected(order) => { root.playlist-sort-selected(order); }
         dismissed => { root.playlists-open = false; }
     }
 

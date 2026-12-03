@@ -1,4 +1,4 @@
-﻿//! The on-disk library of Flatline.
+//! The on-disk library of Flatline.
 //!
 //! # Layer 1 of the isolation ladder
 //!
@@ -6,13 +6,19 @@
 //! It knows the shape of the active queue and the thumbnail cache, and it
 //! queries the [`database`] crate for persistence. It knows nothing about
 //! resolving URLs, playback or the user interface.
+//!
+//! The [`app_settings`] module holds the behaviour that is remembered
+//! between runs, such as the order the playlist list is shown in.
 
+pub mod app_settings;
 pub mod cache;
 pub mod store;
 
+pub use app_settings::AppSettings;
 pub use cache::ThumbnailCache;
 pub use store::{
-    ACTIVE_QUEUE_ID, ACTIVE_QUEUE_NAME, HistoryEntry, PlaylistInfo, Queue, QueueEntry,
+    ACTIVE_QUEUE_ID, ACTIVE_QUEUE_NAME, HistoryEntry, PlaylistInfo, PlaylistOrder, Queue,
+    QueueEntry,
 };
 
 /// Everything that can go wrong while using the library.

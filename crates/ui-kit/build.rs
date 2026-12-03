@@ -71,6 +71,10 @@ const REQUIRED_GLYPHS: &[(&str, u32)] = &[
     ("more_vert", 0xe5d4),
     ("content_copy", 0xe14d),
     ("delete", 0xe872),
+    ("sort", 0xe164),
+    ("sort_by_alpha", 0xe053),
+    ("arrow_downward", 0xe5db),
+    ("arrow_upward", 0xe5d8),
 ];
 
 /// Key CJK codepoints to verify Noto Sans CJK SC coverage.

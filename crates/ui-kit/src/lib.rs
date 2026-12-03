@@ -286,6 +286,46 @@ pub struct PlaylistListEntry {
     pub is_active_queue: bool,
 }
 
+/// The order the playlist list is shown in.
+///
+/// The names are the ones the interface uses, and they are what the host
+/// stores, so the order survives a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaylistSort {
+    /// By name, from A to Z. This is the order the list starts in.
+    #[default]
+    NameAsc,
+    /// By name, from Z to A.
+    NameDesc,
+    /// By the time the playlist was last changed, the newest first.
+    ModifiedDesc,
+    /// By the time the playlist was last changed, the oldest first.
+    ModifiedAsc,
+}
+
+impl PlaylistSort {
+    /// The name the order is stored under.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlaylistSort::NameAsc => "name_asc",
+            PlaylistSort::NameDesc => "name_desc",
+            PlaylistSort::ModifiedDesc => "modified_desc",
+            PlaylistSort::ModifiedAsc => "modified_asc",
+        }
+    }
+
+    /// The order a stored name stands for, when it is one of ours.
+    pub fn parse(value: &str) -> Option<PlaylistSort> {
+        match value {
+            "name_asc" => Some(PlaylistSort::NameAsc),
+            "name_desc" => Some(PlaylistSort::NameDesc),
+            "modified_desc" => Some(PlaylistSort::ModifiedDesc),
+            "modified_asc" => Some(PlaylistSort::ModifiedAsc),
+            _ => None,
+        }
+    }
+}
+
 /// One entry of the playback history shown in the history dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryListEntry {
@@ -426,10 +466,21 @@ impl PlayerUi {
 
     /// Switches between windowed and full screen.
     pub fn toggle_fullscreen(&self) {
-        let fullscreen = !self.fullscreen.get();
+        self.set_fullscreen(!self.fullscreen.get());
+    }
+
+    /// Shows the window in full screen, or leaves full screen.
+    ///
+    /// The host uses this to put the window back the way the user left it.
+    pub fn set_fullscreen(&self, fullscreen: bool) {
         self.fullscreen.set(fullscreen);
         self.window.window().set_fullscreen(fullscreen);
         self.window.set_fullscreen(fullscreen);
+    }
+
+    /// Whether the window is in full screen.
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen.get()
     }
 
     // ------------------------------------------------------------- state --
@@ -745,6 +796,16 @@ impl PlayerUi {
         self.window.set_playlists_open(true);
     }
 
+    /// The order the playlist list is shown in.
+    pub fn set_playlist_sort(&self, sort: PlaylistSort) {
+        self.window.set_playlist_sort(sort.as_str().into());
+    }
+
+    /// The order the playlist list is shown in.
+    pub fn playlist_sort(&self) -> PlaylistSort {
+        PlaylistSort::parse(&self.window.get_playlist_sort()).unwrap_or_default()
+    }
+
     /// Closes the list of playlists.
     pub fn close_playlists(&self) {
         self.window.set_playlists_open(false);
@@ -788,11 +849,12 @@ impl PlayerUi {
         playlists: &[PlaylistListEntry],
     ) {
         self.set_playlists(playlists);
+        let already_open = self.window.get_queue_open();
+        let title_changed = self.window.get_queue_title() != title;
         self.window.set_queue_title(title.into());
         self.window.set_queue_in_playlist(
             playlists.iter().any(|playlist| playlist.active && !playlist.is_active_queue),
         );
-        let already_open = self.window.get_queue_open();
         let items: Vec<QueueItem> = entries
             .iter()
             .enumerate()
@@ -817,11 +879,17 @@ impl PlayerUi {
             entries.iter().position(|entry| entry.current).map_or(-1, |index| index as i32);
         self.window.set_queue_current_id(current_id);
         self.window.set_queue_current_index(current_index);
-        // Scroll position is managed by the dialog itself: on open it centers the
-        // current entry within bounds, while refreshes keep the user's scroll.
+        // Scroll position is managed by the dialog itself: on open (or when
+        // switching to a different playlist) it centers the current entry
+        // within bounds, while same-list refreshes keep the user's scroll.
         if !already_open {
             self.window.set_queue_long_press_index(-1);
             self.window.set_queue_drag_pointer_y(0.0);
+            self.window.set_queue_content_y(0.0);
+        }
+        if !already_open || title_changed {
+            self.window
+                .set_queue_scroll_request(self.window.get_queue_scroll_request().wrapping_add(1));
         }
         self.window.set_queue_open(true);
     }
@@ -1091,6 +1159,14 @@ impl PlayerUi {
         self.window.on_playlist_selected(move |id| handler(id.to_string()));
     }
 
+    /// Called when the user picks the order the playlist list is shown in.
+    pub fn on_playlist_sort_selected(&self, handler: impl Fn(PlaylistSort) + 'static) {
+        self.window.on_playlist_sort_selected(move |order| {
+            let order = order.to_string();
+            handler(PlaylistSort::parse(&order).unwrap_or_default());
+        });
+    }
+
     /// Called when the user confirms the name of a new playlist.
     pub fn on_create_playlist(&self, handler: impl Fn(String) + 'static) {
         self.window.on_create_playlist(move |name| handler(name.to_string()));
@@ -1307,6 +1383,23 @@ mod tests {
         assert_eq!(ui.window().get_playlist_items().row_count(), 2);
         assert!(ui.window().get_playlist_items().row_data(1).expect("the row exists").active);
 
+        // The order the list is shown in is the one the host sets, and the
+        // names of the orders are the ones the host stores.
+        assert_eq!(ui.playlist_sort(), PlaylistSort::NameAsc);
+        assert_eq!(ui.window().get_playlist_sort(), "name_asc");
+        ui.set_playlist_sort(PlaylistSort::ModifiedDesc);
+        assert_eq!(ui.playlist_sort(), PlaylistSort::ModifiedDesc);
+        assert_eq!(ui.window().get_playlist_sort(), "modified_desc");
+        for sort in [
+            PlaylistSort::NameAsc,
+            PlaylistSort::NameDesc,
+            PlaylistSort::ModifiedDesc,
+            PlaylistSort::ModifiedAsc,
+        ] {
+            assert_eq!(PlaylistSort::parse(sort.as_str()), Some(sort));
+        }
+        assert_eq!(PlaylistSort::parse("something else"), None);
+
         ui.show_queue(&[], "Queue [Mix]", &playlists);
         assert_eq!(ui.window().get_queue_title(), "Queue [Mix]");
         assert!(ui.window().get_queue_in_playlist());
@@ -1320,6 +1413,49 @@ mod tests {
         assert!(!ui.window().get_playlists_open());
         assert!(!ui.window().get_create_playlist_open());
         assert_eq!(ui.window().get_create_playlist_duplicate(), "");
+
+        // Queue scroll-request behavior: opening or switching playlists
+        // requests a scroll-to-current and clears stale scroll offsets, while
+        // same-list refreshes preserve the user's scroll position.
+        let make_entries = |count: i32, current_idx: usize| -> Vec<QueueListEntry> {
+            (0..count)
+                .map(|i| QueueListEntry {
+                    id: i + 1,
+                    position: i,
+                    title: format!("Video {i}"),
+                    uploader: "Channel".to_string(),
+                    thumbnail: None,
+                    current: i as usize == current_idx,
+                    url: format!("https://example.com/{i}"),
+                })
+                .collect()
+        };
+
+        ui.window().set_queue_open(false);
+        ui.window().set_queue_content_y(-420.0);
+        let initial_req = ui.window().get_queue_scroll_request();
+        let entries = make_entries(20, 12);
+        ui.show_queue(&entries, "Queue", &[]);
+        assert!(ui.window().get_queue_open());
+        assert_eq!(ui.window().get_queue_current_index(), 12);
+        assert_eq!(ui.window().get_queue_current_id(), 13);
+        assert_eq!(ui.window().get_queue_content_y(), 0.0);
+        assert_eq!(ui.window().get_queue_scroll_request(), initial_req + 1);
+
+        ui.window().set_queue_content_y(-640.0);
+        ui.show_queue(&entries, "Queue", &[]);
+        assert_eq!(ui.window().get_queue_scroll_request(), initial_req + 1);
+        assert_eq!(ui.window().get_queue_content_y(), -640.0);
+
+        ui.window().set_queue_open(false);
+        ui.show_queue(&entries, "Queue", &[]);
+        assert_eq!(ui.window().get_queue_content_y(), 0.0);
+        assert_eq!(ui.window().get_queue_scroll_request(), initial_req + 2);
+
+        let playlist_entries = make_entries(25, 18);
+        ui.show_queue(&playlist_entries, "Queue [Mix]", &playlists);
+        assert_eq!(ui.window().get_queue_current_index(), 18);
+        assert_eq!(ui.window().get_queue_scroll_request(), initial_req + 3);
     }
 
     #[test]

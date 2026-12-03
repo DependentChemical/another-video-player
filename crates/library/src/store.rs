@@ -30,6 +30,50 @@ const PLAYLIST_TABLE: &str = "playlist_table";
 /// The single-row table that remembers which playlist the player is on.
 const PLAYER_TABLE: &str = "player";
 
+/// The order the playlist list is shown in.
+///
+/// The order is a behaviour of the player, not a preference of the user, so
+/// it is stored in the key-value table of the library and restored on the
+/// next run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaylistOrder {
+    /// By name, from A to Z. This is the order the list starts in.
+    #[default]
+    NameAsc,
+    /// By name, from Z to A.
+    NameDesc,
+    /// By the time the playlist was last changed, the newest first.
+    ModifiedDesc,
+    /// By the time the playlist was last changed, the oldest first.
+    ModifiedAsc,
+}
+
+impl PlaylistOrder {
+    /// The name the order is stored under.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlaylistOrder::NameAsc => "name_asc",
+            PlaylistOrder::NameDesc => "name_desc",
+            PlaylistOrder::ModifiedDesc => "modified_desc",
+            PlaylistOrder::ModifiedAsc => "modified_asc",
+        }
+    }
+
+    /// The order a stored name stands for, when it is one of ours.
+    ///
+    /// A name that is not ours is not an order, so it reads as `None` and
+    /// the caller keeps what it had.
+    pub fn parse(value: &str) -> Option<PlaylistOrder> {
+        match value {
+            "name_asc" => Some(PlaylistOrder::NameAsc),
+            "name_desc" => Some(PlaylistOrder::NameDesc),
+            "modified_desc" => Some(PlaylistOrder::ModifiedDesc),
+            "modified_asc" => Some(PlaylistOrder::ModifiedAsc),
+            _ => None,
+        }
+    }
+}
+
 /// One entry of the playlist list.
 ///
 /// The built-in active queue is included as the first entry, with
@@ -1091,11 +1135,20 @@ impl Queue {
             .map_err(Error::from)
     }
 
-    /// Every playlist, with the built-in active queue first.
+    /// Every playlist, in the order the playlist list is shown in.
     ///
-    /// User playlists are ordered by name; their ids stay the stable way to
-    /// address them, so duplicate names are harmless.
+    /// The list starts in the order the user asked for last time, which is
+    /// the order by name from A to Z.
     pub fn playlists(&self) -> Result<Vec<PlaylistInfo>, Error> {
+        self.playlists_in_order(PlaylistOrder::default())
+    }
+
+    /// Every playlist, in the order the user asked for.
+    ///
+    /// The built-in active queue is part of the list and is sorted like
+    /// every other playlist, so one order applies to the whole list. Its
+    /// modification time is zero, because the queue itself keeps no date.
+    pub fn playlists_in_order(&self, order: PlaylistOrder) -> Result<Vec<PlaylistInfo>, Error> {
         self.db
             .with_connection(|connection| {
                 let active_id = active_playlist_id_in(connection)?;
@@ -1113,7 +1166,7 @@ impl Queue {
 
                 let mut statement = connection.prepare(&format!(
                     "SELECT id, name, table_name, created_at, updated_at, current_entry_id
-                     FROM {PLAYLIST_TABLE} ORDER BY name COLLATE NOCASE, id"
+                     FROM {PLAYLIST_TABLE}"
                 ))?;
                 let rows = statement.query_map([], |row| {
                     let id: String = row.get(0)?;
@@ -1129,6 +1182,7 @@ impl Queue {
                     })
                 })?;
                 playlists.extend(rows.collect::<Result<Vec<_>, _>>()?);
+                sort_playlists(&mut playlists, order);
                 Ok(playlists)
             })
             .map_err(Error::from)
@@ -1518,6 +1572,38 @@ fn active_playlist_id_in(connection: &Connection) -> rusqlite::Result<Option<Str
         })
         .optional()?;
     Ok(value.flatten())
+}
+
+/// Puts the playlist list in the order the user asked for.
+///
+/// Names are compared the way a reader would, so the case of a name does
+/// not decide its place. Playlists that share a name or a date keep the
+/// order they had, which is the order their ids give them.
+fn sort_playlists(playlists: &mut [PlaylistInfo], order: PlaylistOrder) {
+    match order {
+        PlaylistOrder::NameAsc => playlists.sort_by(|left, right| {
+            compare_names(&left.name, &right.name).then_with(|| left.id.cmp(&right.id))
+        }),
+        PlaylistOrder::NameDesc => playlists.sort_by(|left, right| {
+            compare_names(&right.name, &left.name).then_with(|| left.id.cmp(&right.id))
+        }),
+        PlaylistOrder::ModifiedDesc => playlists.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| compare_names(&left.name, &right.name))
+        }),
+        PlaylistOrder::ModifiedAsc => playlists.sort_by(|left, right| {
+            left.updated_at
+                .cmp(&right.updated_at)
+                .then_with(|| compare_names(&left.name, &right.name))
+        }),
+    }
+}
+
+/// Compares two playlist names the way a reader would: case does not matter.
+fn compare_names(left: &str, right: &str) -> std::cmp::Ordering {
+    left.to_lowercase().cmp(&right.to_lowercase())
 }
 
 /// The table a playlist id addresses.
@@ -2108,6 +2194,75 @@ mod tests {
 
         assert!(queue.remove_entry(999).expect("remove works").is_none());
         assert_eq!(queue.count().expect("count works"), 1);
+    }
+
+    #[test]
+    fn the_playlist_list_is_sorted_by_name() {
+        let queue = queue();
+        queue.create_playlist("zebra").expect("create works");
+        queue.create_playlist("Apple").expect("create works");
+        queue.create_playlist("mango").expect("create works");
+
+        let names = |order: PlaylistOrder| {
+            queue
+                .playlists_in_order(order)
+                .expect("playlists work")
+                .into_iter()
+                .map(|playlist| playlist.name)
+                .collect::<Vec<_>>()
+        };
+
+        // The case of a name does not decide its place.
+        assert_eq!(names(PlaylistOrder::NameAsc), vec!["Active Queue", "Apple", "mango", "zebra"]);
+        assert_eq!(names(PlaylistOrder::NameDesc), vec!["zebra", "mango", "Apple", "Active Queue"]);
+    }
+
+    #[test]
+    fn the_playlist_list_is_sorted_by_modification() {
+        let queue = queue();
+        let older = queue.create_playlist("Older").expect("create works");
+        let newer = queue.create_playlist("Newer").expect("create works");
+        set_updated_at(&queue, &older.id, 100);
+        set_updated_at(&queue, &newer.id, 200);
+
+        let names = |order: PlaylistOrder| {
+            queue
+                .playlists_in_order(order)
+                .expect("playlists work")
+                .into_iter()
+                .map(|playlist| playlist.name)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(names(PlaylistOrder::ModifiedDesc), vec!["Newer", "Older", "Active Queue"]);
+        assert_eq!(names(PlaylistOrder::ModifiedAsc), vec!["Active Queue", "Older", "Newer"]);
+    }
+
+    #[test]
+    fn the_order_names_survive_a_round_trip() {
+        for order in [
+            PlaylistOrder::NameAsc,
+            PlaylistOrder::NameDesc,
+            PlaylistOrder::ModifiedDesc,
+            PlaylistOrder::ModifiedAsc,
+        ] {
+            assert_eq!(PlaylistOrder::parse(order.as_str()), Some(order));
+        }
+        assert_eq!(PlaylistOrder::parse("something else"), None);
+        assert_eq!(PlaylistOrder::default(), PlaylistOrder::NameAsc);
+    }
+
+    /// Gives a playlist a known modification time.
+    fn set_updated_at(queue: &Queue, playlist_id: &str, updated_at: i64) {
+        queue
+            .db
+            .with_connection(|connection| {
+                connection.execute(
+                    "UPDATE playlist_table SET updated_at = ?1 WHERE id = ?2",
+                    params![updated_at, playlist_id],
+                )
+            })
+            .expect("the modification time is written");
     }
 
     #[test]

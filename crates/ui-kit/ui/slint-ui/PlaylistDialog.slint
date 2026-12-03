@@ -1,18 +1,40 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { CloseButton, FlatButton, PlayIcon } from "../widgets.slint";
+import {
+    ArrowDownIcon, ArrowUpIcon, CloseButton, FlatButton, PlayIcon, SortButton,
+    SortByAlphaIcon, SortByAlphaReversedIcon
+} from "../widgets.slint";
 import { PlaylistItem } from "types.slint";
 
 // The list of every playlist, shown from the sidebar.
 //
 // The built-in active queue is part of the list, so selecting a playlist is
 // always the same interaction whether it is built in or user created.
+//
+// The order of the list is the one the user asked for last time. The button
+// in the upper right corner opens a menu with the four orders, and the mark
+// on the button tells which one is in use.
 export component PlaylistDialog inherits Rectangle {
     in-out property <bool> open: false;
     in property <[PlaylistItem]> items: [];
+    // The order the list is shown in: "name_asc", "name_desc",
+    // "modified_desc" or "modified_asc".
+    in-out property <string> sort: "name_asc";
     callback playlist-selected(string);
     callback create-requested();
+    callback sort-selected(string);
     callback dismissed();
+
+    private property <bool> sort-menu-open: false;
+    private property <length> menu-anchor-x: 0px;
+    private property <length> menu-anchor-y: 0px;
+
+    // The menu goes away with the dialog, so it is never left open.
+    changed open => {
+        if !self.open {
+            self.sort-menu-open = false;
+        }
+    }
 
     background: #00000088;
 
@@ -52,10 +74,26 @@ export component PlaylistDialog inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                CloseButton {
-                    clicked => {
-                        root.open = false;
-                        root.dismissed();
+                HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+
+                    sort-button := SortButton {
+                        sort: root.sort;
+                        clicked => {
+                            root.menu-anchor-x = sort-button.absolute-position.x
+                                - panel.absolute-position.x + sort-button.width;
+                            root.menu-anchor-y = sort-button.absolute-position.y
+                                - panel.absolute-position.y + sort-button.height + 4px;
+                            root.sort-menu-open = !root.sort-menu-open;
+                        }
+                    }
+
+                    CloseButton {
+                        clicked => {
+                            root.open = false;
+                            root.dismissed();
+                        }
                     }
                 }
             }
@@ -126,6 +164,184 @@ export component PlaylistDialog inherits Rectangle {
                 primary: true;
                 clicked => {
                     root.create-requested();
+                }
+            }
+        }
+
+        // The sorting menu hangs below the button that opened it. It covers
+        // the panel, so a click outside the menu only closes the menu.
+        if root.sort-menu-open: Rectangle {
+            x: 0;
+            y: 0;
+            width: panel.width;
+            height: panel.height;
+            background: transparent;
+
+            TouchArea {
+                clicked => {
+                    root.sort-menu-open = false;
+                }
+            }
+
+            Rectangle {
+                x: min(max(8px, root.menu-anchor-x - self.width), panel.width - self.width - 8px);
+                y: root.menu-anchor-y;
+                width: menu-layout.preferred-width;
+                height: menu-layout.preferred-height;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.panel;
+                drop-shadow-blur: 16px;
+                drop-shadow-color: #00000099;
+
+                menu-layout := VerticalLayout {
+                    padding: 6px;
+                    spacing: 2px;
+
+                    name-asc := Rectangle {
+                        height: 34px;
+                        border-radius: 6px;
+                        background: name-asc-touch.pressed
+                            ? Theme.elevated
+                            : (name-asc-touch.has-hover ? #ffffff14 : transparent);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+
+                            SortByAlphaIcon {
+                                width: 16px;
+                                height: 16px;
+                                ink: root.sort == "name_asc" ? Theme.accent : Theme.muted;
+                            }
+
+                            Text {
+                                text: "Sort by Name";
+                                color: Theme.fg;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        name-asc-touch := TouchArea {
+                            clicked => {
+                                root.sort = "name_asc";
+                                root.sort-menu-open = false;
+                                root.sort-selected("name_asc");
+                            }
+                        }
+                    }
+
+                    name-desc := Rectangle {
+                        height: 34px;
+                        border-radius: 6px;
+                        background: name-desc-touch.pressed
+                            ? Theme.elevated
+                            : (name-desc-touch.has-hover ? #ffffff14 : transparent);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+
+                            SortByAlphaReversedIcon {
+                                width: 16px;
+                                height: 16px;
+                                ink: root.sort == "name_desc" ? Theme.accent : Theme.muted;
+                            }
+
+                            Text {
+                                text: "Sort by Name";
+                                color: Theme.fg;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        name-desc-touch := TouchArea {
+                            clicked => {
+                                root.sort = "name_desc";
+                                root.sort-menu-open = false;
+                                root.sort-selected("name_desc");
+                            }
+                        }
+                    }
+
+                    modified-desc := Rectangle {
+                        height: 34px;
+                        border-radius: 6px;
+                        background: modified-desc-touch.pressed
+                            ? Theme.elevated
+                            : (modified-desc-touch.has-hover ? #ffffff14 : transparent);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+
+                            ArrowDownIcon {
+                                width: 16px;
+                                height: 16px;
+                                ink: root.sort == "modified_desc" ? Theme.accent : Theme.muted;
+                            }
+
+                            Text {
+                                text: "Sort by Modified";
+                                color: Theme.fg;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        modified-desc-touch := TouchArea {
+                            clicked => {
+                                root.sort = "modified_desc";
+                                root.sort-menu-open = false;
+                                root.sort-selected("modified_desc");
+                            }
+                        }
+                    }
+
+                    modified-asc := Rectangle {
+                        height: 34px;
+                        border-radius: 6px;
+                        background: modified-asc-touch.pressed
+                            ? Theme.elevated
+                            : (modified-asc-touch.has-hover ? #ffffff14 : transparent);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            cross-axis-alignment: center;
+
+                            ArrowUpIcon {
+                                width: 16px;
+                                height: 16px;
+                                ink: root.sort == "modified_asc" ? Theme.accent : Theme.muted;
+                            }
+
+                            Text {
+                                text: "Sort by Modified";
+                                color: Theme.fg;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        modified-asc-touch := TouchArea {
+                            clicked => {
+                                root.sort = "modified_asc";
+                                root.sort-menu-open = false;
+                                root.sort-selected("modified_asc");
+                            }
+                        }
+                    }
                 }
             }
         }

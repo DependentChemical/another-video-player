@@ -18,6 +18,7 @@ export component QueueDialog inherits Rectangle {
     in property <bool> in-playlist: false;
     in property <[PlaylistItem]> playlists: [];
     in-out property <length> queue-content-y: 0px;
+    in property <int> scroll-request: 0;
     // The absolute (window) y of the pointer during a drag. Kept by the
     // dragged row itself because Slint only updates the grabbed `TouchArea`
     // while the button is held, never its siblings. Absolute coordinates are
@@ -55,6 +56,7 @@ export component QueueDialog inherits Rectangle {
     // title lines and one uploader line, with overflow truncated.
     private property <length> row-height: 76px;
     private property <bool> scroll-to-current-pending: false;
+    private property <int> scroll-attempts: 0;
 
     // The row the pointer would drop onto, in the list's content space. The
     // pointer is stored in window coordinates, so subtract the content
@@ -68,6 +70,14 @@ export component QueueDialog inherits Rectangle {
                 / root.row-step),
             0, root.items.length - 1);
 
+    // MainWindow creates this dialog inside `if root.queue-open:`, so `open` is
+    // already true at creation and `changed open` does not fire on open.
+    init => {
+        if root.open {
+            root.request-scroll-to-current();
+        }
+    }
+
     changed drag-scroll-tick => {
         root.auto-scroll();
     }
@@ -78,24 +88,24 @@ export component QueueDialog inherits Rectangle {
             self.picker-open = false;
             self.picker-moves = false;
             self.scroll-to-current-pending = false;
+            scroll-timer.running = false;
         } else {
-            self.scroll-to-current-pending = true;
-            self.scroll-to-current();
+            self.request-scroll-to-current();
         }
     }
 
-    changed current-index => {
+    changed scroll-request => {
         if self.open {
-            self.scroll-to-current-pending = true;
-            self.scroll-to-current();
+            self.request-scroll-to-current();
         }
     }
 
     changed items => {
         if self.open && self.scroll-to-current-pending {
-            self.scroll-to-current();
+            self.scroll-to-current(false);
+        } else {
+            root.queue-content-y = root.clamped-scroll(root.queue-content-y);
         }
-        root.queue-content-y = root.clamped-scroll(root.queue-content-y);
     }
 
     changed queue-content-y => {
@@ -160,9 +170,18 @@ export component QueueDialog inherits Rectangle {
 
                 changed visible-height => {
                     if root.scroll-to-current-pending {
-                        root.scroll-to-current();
+                        root.scroll-to-current(false);
+                    } else {
+                        root.queue-content-y = root.clamped-scroll(root.queue-content-y);
                     }
-                    root.queue-content-y = root.clamped-scroll(root.queue-content-y);
+                }
+
+                changed content-height => {
+                    if root.scroll-to-current-pending {
+                        root.scroll-to-current(false);
+                    } else {
+                        root.queue-content-y = root.clamped-scroll(root.queue-content-y);
+                    }
                 }
 
                 VerticalLayout {
@@ -679,8 +698,35 @@ export component QueueDialog inherits Rectangle {
         return clamp(y, root.min-scroll(), 0px);
     }
 
-    function scroll-to-current() {
-        if root.current-index < 0 || root.items.length <= 0 {
+    function expected-content-height() -> length {
+        return root.items.length <= 0
+            ? 0px
+            : root.items.length * root.row-step - root.row-spacing;
+    }
+
+    function request-scroll-to-current() {
+        if !root.open || root.current-index < 0 || root.current-index >= root.items.length || root.items.length <= 0 {
+            root.scroll-to-current-pending = false;
+            root.scroll-attempts = 0;
+            scroll-timer.running = false;
+            return;
+        }
+        root.scroll-to-current-pending = true;
+        root.scroll-attempts = 0;
+        root.scroll-to-current(false);
+        if root.scroll-to-current-pending {
+            scroll-timer.running = true;
+        }
+    }
+
+    // Center the active row in the viewport when possible, clamping to the
+    // scrollable bounds when it sits near the top or bottom of the list.
+    // Wait until the ScrollView has laid out all rows so clamping uses the real
+    // content height instead of an intermediate pre-layout height.
+    function scroll-to-current(force: bool) {
+        if !root.open || root.current-index < 0 || root.current-index >= root.items.length || root.items.length <= 0 {
+            root.scroll-to-current-pending = false;
+            scroll-timer.running = false;
             return;
         }
         let visible-height = scroll-view.visible-height;
@@ -688,12 +734,31 @@ export component QueueDialog inherits Rectangle {
         if visible-height <= 0px || content-height <= 0px {
             return;
         }
+        if !force && content-height < root.expected-content-height() - 1px {
+            return;
+        }
         let row-top = root.current-index * root.row-step;
         let centered = -max(0px, row-top - max(0px, (visible-height - root.row-height) / 2));
-        let target = root.clamped-scroll(centered);
-        root.queue-content-y = target;
-        if root.clamped-scroll(centered) == target {
-            root.scroll-to-current-pending = false;
+        root.queue-content-y = root.clamped-scroll(centered);
+        root.scroll-to-current-pending = false;
+        scroll-timer.running = false;
+    }
+
+    scroll-timer := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            if !root.scroll-to-current-pending {
+                self.running = false;
+                return;
+            }
+            root.scroll-attempts += 1;
+            let force = root.scroll-attempts >= 20;
+            root.scroll-to-current(force);
+            if force {
+                root.scroll-to-current-pending = false;
+                self.running = false;
+            }
         }
     }
 
