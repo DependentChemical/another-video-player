@@ -92,6 +92,14 @@ impl Shell {
         let loading = Rc::new(RefCell::new(Loading::new()));
         let update = Rc::new(RefCell::new(None::<PendingUpdate>));
         let source_lists = Rc::new(RefCell::new(SourceLists::default()));
+
+        // The window is put back the way the user left it, before it is
+        // shown, so it opens in the right place and in the right size.
+        restore_window(&ui, &app);
+
+        // The playlist list starts in the order the user asked for last time.
+        ui.set_playlist_sort(playlist_sort(app.playlist_order()));
+
         {
             let update = Rc::clone(&update);
             let app = Arc::clone(&app);
@@ -148,7 +156,17 @@ impl Shell {
                 }
                 match event {
                     winit::event::WindowEvent::CloseRequested => {
+                        // The state of the last moments must not be lost.
+                        app_for_close.save_window_state_now();
                         app_for_close.shutdown();
+                        EventResult::Propagate
+                    }
+                    winit::event::WindowEvent::Resized(size) => {
+                        remember_window_size(&app_for_close, slint_window, *size);
+                        EventResult::Propagate
+                    }
+                    winit::event::WindowEvent::Moved(position) => {
+                        remember_window_position(&app_for_close, slint_window, *position);
                         EventResult::Propagate
                     }
                     winit::event::WindowEvent::CursorLeft { .. } => {
@@ -293,6 +311,16 @@ impl Shell {
             let ui_for_playlists = Rc::clone(&ui);
             ui.on_playlists_requested(move || {
                 ui_for_playlists.show_playlists(&playlist_list(&app));
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_sort = Rc::clone(&ui);
+            ui.on_playlist_sort_selected(move |sort| {
+                app.set_playlist_order(playlist_order(sort));
+                ui_for_sort.set_playlist_sort(sort);
+                // The list is shown again, so it is in the new order.
+                ui_for_sort.show_playlists(&playlist_list(&app));
             });
         }
         {
@@ -632,7 +660,11 @@ impl Shell {
         }
         {
             let handle = Rc::clone(&ui);
-            ui.on_fullscreen_toggled(move || handle.toggle_fullscreen());
+            let app = Arc::clone(&app);
+            ui.on_fullscreen_toggled(move || {
+                handle.toggle_fullscreen();
+                app.remember_fullscreen(handle.is_fullscreen());
+            });
         }
         {
             let app = Arc::clone(&app);
@@ -681,6 +713,10 @@ impl Shell {
                 tick(&ui, &app, &mut loading, &update, &source_lists);
                 spinner_step.set((spinner_step.get() + 1) % 3);
                 ui.set_spinner_step(spinner_step.get());
+                // The place and the size of the window are written out
+                // every now and then, so a run that ends badly still keeps
+                // them.
+                app.save_window_state();
                 let visible = ui.controls_popup_open()
                     || (ui.has_media()
                         && (controls_hovered.get()
@@ -752,6 +788,102 @@ fn requested_url(url: &str) -> Option<&str> {
 fn release_empty_url_bar(ui: &PlayerUi) {
     if ui.get_url().trim().is_empty() {
         ui.blur_url();
+    }
+}
+
+/// Puts the window back the way the user left it.
+///
+/// A window that was in full screen opens in full screen again. Every other
+/// window opens where it was and as big as it was. A window that was never
+/// stored keeps the size the player prefers.
+fn restore_window(ui: &PlayerUi, app: &App) {
+    let state = app.window_state();
+    if state.fullscreen {
+        ui.set_fullscreen(true);
+        return;
+    }
+    if state.width <= 0.0 || state.height <= 0.0 {
+        return;
+    }
+    let window = ui.window().window();
+    window.set_size(slint::LogicalSize::new(state.width as f32, state.height as f32));
+    window.set_position(slint::LogicalPosition::new(state.x as f32, state.y as f32));
+    app_logging::notice(format!(
+        "the window opens at {}x{} at {},{}",
+        state.width, state.height, state.x, state.y
+    ));
+}
+
+/// Remembers the size of the window.
+///
+/// A minimized window has no size and a full screen window has the size of
+/// the screen; neither is the size the user wants to come back to, so both
+/// are left alone.
+fn remember_window_size(app: &App, window: &slint::Window, size: winit::dpi::PhysicalSize<u32>) {
+    if size.width == 0 || size.height == 0 {
+        return;
+    }
+    if window.is_fullscreen() {
+        return;
+    }
+    let scale = scale_factor(window);
+    let state = app.window_state();
+    app.remember_window(size.width as f64 / scale, size.height as f64 / scale, state.x, state.y);
+}
+
+/// Remembers where the window is.
+///
+/// A minimized window is moved off the screen by the system, so its place
+/// is not the one the user chose.
+fn remember_window_position(
+    app: &App,
+    window: &slint::Window,
+    position: winit::dpi::PhysicalPosition<i32>,
+) {
+    if is_minimized(window) || window.is_fullscreen() {
+        return;
+    }
+    let scale = scale_factor(window);
+    let state = app.window_state();
+    app.remember_window(
+        state.width,
+        state.height,
+        position.x as f64 / scale,
+        position.y as f64 / scale,
+    );
+}
+
+/// Whether the native window is minimized.
+fn is_minimized(window: &slint::Window) -> bool {
+    window.with_winit_window(|native| native.is_minimized().unwrap_or(false)).unwrap_or(false)
+}
+
+/// The scale factor of the screen the window is on.
+///
+/// The geometry is remembered in logical pixels, so it keeps its size on a
+/// screen with another scale factor.
+fn scale_factor(window: &slint::Window) -> f64 {
+    let scale = window.scale_factor() as f64;
+    if scale > 0.0 { scale } else { 1.0 }
+}
+
+/// The order the interface asked for, in the words the library stores.
+fn playlist_order(sort: ui_kit::PlaylistSort) -> library::PlaylistOrder {
+    match sort {
+        ui_kit::PlaylistSort::NameAsc => library::PlaylistOrder::NameAsc,
+        ui_kit::PlaylistSort::NameDesc => library::PlaylistOrder::NameDesc,
+        ui_kit::PlaylistSort::ModifiedDesc => library::PlaylistOrder::ModifiedDesc,
+        ui_kit::PlaylistSort::ModifiedAsc => library::PlaylistOrder::ModifiedAsc,
+    }
+}
+
+/// The order the library stored, in the words the interface uses.
+fn playlist_sort(order: library::PlaylistOrder) -> ui_kit::PlaylistSort {
+    match order {
+        library::PlaylistOrder::NameAsc => ui_kit::PlaylistSort::NameAsc,
+        library::PlaylistOrder::NameDesc => ui_kit::PlaylistSort::NameDesc,
+        library::PlaylistOrder::ModifiedDesc => ui_kit::PlaylistSort::ModifiedDesc,
+        library::PlaylistOrder::ModifiedAsc => ui_kit::PlaylistSort::ModifiedAsc,
     }
 }
 
@@ -1388,10 +1520,24 @@ impl std::error::Error for Error {}
 #[cfg(test)]
 mod tests {
     use super::{
-        player_to_slider_volume, requested_url, slider_to_player_volume, slider_volume_changed,
-        toggle_mute,
+        player_to_slider_volume, playlist_order, playlist_sort, requested_url,
+        slider_to_player_volume, slider_volume_changed, toggle_mute,
     };
     use std::cell::Cell;
+
+    #[test]
+    fn the_order_survives_the_way_from_the_interface_to_the_library() {
+        for sort in [
+            ui_kit::PlaylistSort::NameAsc,
+            ui_kit::PlaylistSort::NameDesc,
+            ui_kit::PlaylistSort::ModifiedDesc,
+            ui_kit::PlaylistSort::ModifiedAsc,
+        ] {
+            let order = playlist_order(sort);
+            assert_eq!(order.as_str(), sort.as_str());
+            assert_eq!(playlist_sort(order), sort);
+        }
+    }
 
     #[test]
     fn a_blank_url_is_not_loaded() {

@@ -286,6 +286,46 @@ pub struct PlaylistListEntry {
     pub is_active_queue: bool,
 }
 
+/// The order the playlist list is shown in.
+///
+/// The names are the ones the interface uses, and they are what the host
+/// stores, so the order survives a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaylistSort {
+    /// By name, from A to Z. This is the order the list starts in.
+    #[default]
+    NameAsc,
+    /// By name, from Z to A.
+    NameDesc,
+    /// By the time the playlist was last changed, the newest first.
+    ModifiedDesc,
+    /// By the time the playlist was last changed, the oldest first.
+    ModifiedAsc,
+}
+
+impl PlaylistSort {
+    /// The name the order is stored under.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlaylistSort::NameAsc => "name_asc",
+            PlaylistSort::NameDesc => "name_desc",
+            PlaylistSort::ModifiedDesc => "modified_desc",
+            PlaylistSort::ModifiedAsc => "modified_asc",
+        }
+    }
+
+    /// The order a stored name stands for, when it is one of ours.
+    pub fn parse(value: &str) -> Option<PlaylistSort> {
+        match value {
+            "name_asc" => Some(PlaylistSort::NameAsc),
+            "name_desc" => Some(PlaylistSort::NameDesc),
+            "modified_desc" => Some(PlaylistSort::ModifiedDesc),
+            "modified_asc" => Some(PlaylistSort::ModifiedAsc),
+            _ => None,
+        }
+    }
+}
+
 /// One entry of the playback history shown in the history dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryListEntry {
@@ -426,10 +466,21 @@ impl PlayerUi {
 
     /// Switches between windowed and full screen.
     pub fn toggle_fullscreen(&self) {
-        let fullscreen = !self.fullscreen.get();
+        self.set_fullscreen(!self.fullscreen.get());
+    }
+
+    /// Shows the window in full screen, or leaves full screen.
+    ///
+    /// The host uses this to put the window back the way the user left it.
+    pub fn set_fullscreen(&self, fullscreen: bool) {
         self.fullscreen.set(fullscreen);
         self.window.window().set_fullscreen(fullscreen);
         self.window.set_fullscreen(fullscreen);
+    }
+
+    /// Whether the window is in full screen.
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen.get()
     }
 
     // ------------------------------------------------------------- state --
@@ -743,6 +794,16 @@ impl PlayerUi {
         self.window.set_create_playlist_open(false);
         self.window.set_create_playlist_duplicate("".into());
         self.window.set_playlists_open(true);
+    }
+
+    /// The order the playlist list is shown in.
+    pub fn set_playlist_sort(&self, sort: PlaylistSort) {
+        self.window.set_playlist_sort(sort.as_str().into());
+    }
+
+    /// The order the playlist list is shown in.
+    pub fn playlist_sort(&self) -> PlaylistSort {
+        PlaylistSort::parse(&self.window.get_playlist_sort()).unwrap_or_default()
     }
 
     /// Closes the list of playlists.
@@ -1098,6 +1159,14 @@ impl PlayerUi {
         self.window.on_playlist_selected(move |id| handler(id.to_string()));
     }
 
+    /// Called when the user picks the order the playlist list is shown in.
+    pub fn on_playlist_sort_selected(&self, handler: impl Fn(PlaylistSort) + 'static) {
+        self.window.on_playlist_sort_selected(move |order| {
+            let order = order.to_string();
+            handler(PlaylistSort::parse(&order).unwrap_or_default());
+        });
+    }
+
     /// Called when the user confirms the name of a new playlist.
     pub fn on_create_playlist(&self, handler: impl Fn(String) + 'static) {
         self.window.on_create_playlist(move |name| handler(name.to_string()));
@@ -1313,6 +1382,23 @@ mod tests {
         assert!(ui.window().get_playlists_open());
         assert_eq!(ui.window().get_playlist_items().row_count(), 2);
         assert!(ui.window().get_playlist_items().row_data(1).expect("the row exists").active);
+
+        // The order the list is shown in is the one the host sets, and the
+        // names of the orders are the ones the host stores.
+        assert_eq!(ui.playlist_sort(), PlaylistSort::NameAsc);
+        assert_eq!(ui.window().get_playlist_sort(), "name_asc");
+        ui.set_playlist_sort(PlaylistSort::ModifiedDesc);
+        assert_eq!(ui.playlist_sort(), PlaylistSort::ModifiedDesc);
+        assert_eq!(ui.window().get_playlist_sort(), "modified_desc");
+        for sort in [
+            PlaylistSort::NameAsc,
+            PlaylistSort::NameDesc,
+            PlaylistSort::ModifiedDesc,
+            PlaylistSort::ModifiedAsc,
+        ] {
+            assert_eq!(PlaylistSort::parse(sort.as_str()), Some(sort));
+        }
+        assert_eq!(PlaylistSort::parse("something else"), None);
 
         ui.show_queue(&[], "Queue [Mix]", &playlists);
         assert_eq!(ui.window().get_queue_title(), "Queue [Mix]");

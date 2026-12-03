@@ -25,6 +25,73 @@ use crate::timeline::{LiveAxis, Timeline};
 /// How often Flatline checks GitHub for application and tool updates.
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
+/// The keys the geometry of the window is stored under.
+const WINDOW_WIDTH_KEY: &str = "window.width";
+const WINDOW_HEIGHT_KEY: &str = "window.height";
+const WINDOW_X_KEY: &str = "window.x";
+const WINDOW_Y_KEY: &str = "window.y";
+const WINDOW_FULLSCREEN_KEY: &str = "window.fullscreen";
+
+/// How long the window waits before its state is written out again.
+///
+/// Dragging a window sends a stream of events, and the database does not
+/// have to follow every one of them.
+const WINDOW_STATE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The window as the user left it.
+///
+/// The geometry is in logical pixels, so it keeps its size on a screen with
+/// another scale factor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowState {
+    /// The width of the window.
+    pub width: f64,
+    /// The height of the window.
+    pub height: f64,
+    /// The left edge of the window on the screen.
+    pub x: f64,
+    /// The top edge of the window on the screen.
+    pub y: f64,
+    /// Whether the window was in full screen.
+    pub fullscreen: bool,
+}
+
+/// The window as it is now, and when it was last written out.
+struct RememberedWindow {
+    /// The geometry of the window.
+    state: WindowState,
+    /// When the geometry was last written to the database.
+    written_at: Instant,
+}
+
+impl RememberedWindow {
+    /// Remembers a window that was read from the database.
+    fn new(state: WindowState) -> RememberedWindow {
+        RememberedWindow { state, written_at: Instant::now() }
+    }
+}
+
+/// Reads the window state that was stored in an earlier run.
+///
+/// A window that was never stored has no size, and the player opens at the
+/// size it prefers.
+fn read_window_state(settings: &library::AppSettings) -> WindowState {
+    let number = |key: &str| {
+        settings
+            .get(key)
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or_default()
+    };
+    WindowState {
+        width: number(WINDOW_WIDTH_KEY),
+        height: number(WINDOW_HEIGHT_KEY),
+        x: number(WINDOW_X_KEY),
+        y: number(WINDOW_Y_KEY),
+        fullscreen: settings.get(WINDOW_FULLSCREEN_KEY).as_deref() == Some("true"),
+    }
+}
+
 /// Something the background work wants to tell the user interface.
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -699,6 +766,13 @@ pub struct App {
     live: Mutex<LiveAxis>,
     /// The active queue Flatline keeps between runs.
     queue: Queue,
+    /// The behaviour Flatline keeps between runs, such as the order the
+    /// playlist list is shown in.
+    app_settings: library::AppSettings,
+    /// The order the playlist list is shown in.
+    playlist_order: Mutex<library::PlaylistOrder>,
+    /// The window as the user left it.
+    window: Mutex<RememberedWindow>,
     /// The thumbnails shown before a media is accepted.
     cache: ThumbnailCache,
     /// The directories Flatline uses at runtime.
@@ -750,6 +824,14 @@ impl App {
         let queue =
             Queue::open(paths.database()).map_err(|error| Error::Library(error.to_string()))?;
         app_logging::notice(format!("the library opened at {}", paths.database().display()));
+        let app_settings = library::AppSettings::open(queue.database())
+            .map_err(|error| Error::Library(error.to_string()))?;
+        let playlist_order = app_settings
+            .get(library::app_settings::PLAYLIST_SORT_KEY)
+            .and_then(|value| library::PlaylistOrder::parse(&value))
+            .unwrap_or_default();
+        let window_state = read_window_state(&app_settings);
+        app_logging::notice(format!("the playlist list is sorted by {}", playlist_order.as_str()));
         let cache = ThumbnailCache::new(queue.database(), paths.thumbnails());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -772,6 +854,9 @@ impl App {
             state: Mutex::new(State::default()),
             live: Mutex::new(LiveAxis::new()),
             queue,
+            app_settings,
+            playlist_order: Mutex::new(playlist_order),
+            window: Mutex::new(RememberedWindow::new(window_state)),
             cache,
             paths: paths.clone(),
             stream_buffer,
@@ -1726,13 +1811,101 @@ impl App {
         }
     }
 
-    /// Every playlist, with the built-in active queue first.
+    /// Every playlist, in the order the user asked for.
     pub fn playlists(&self) -> Vec<library::PlaylistInfo> {
-        match self.queue.playlists() {
+        let order = self.playlist_order();
+        match self.queue.playlists_in_order(order) {
             Ok(playlists) => playlists,
             Err(error) => {
                 app_logging::error(format!("the playlists could not be read: {error}"));
                 Vec::new()
+            }
+        }
+    }
+
+    /// The order the playlist list is shown in.
+    pub fn playlist_order(&self) -> library::PlaylistOrder {
+        *self.playlist_order.lock().expect("the playlist order is not poisoned")
+    }
+
+    /// Puts the playlist list in another order and remembers it.
+    ///
+    /// The order is stored, so the list is shown the same way the next time
+    /// the player starts.
+    pub fn set_playlist_order(&self, order: library::PlaylistOrder) {
+        *self.playlist_order.lock().expect("the playlist order is not poisoned") = order;
+        if let Err(error) =
+            self.app_settings.set(library::app_settings::PLAYLIST_SORT_KEY, order.as_str())
+        {
+            app_logging::error(format!("the playlist order could not be stored: {error}"));
+        }
+        app_logging::notice(format!("the playlist list is now sorted by {}", order.as_str()));
+    }
+
+    /// The window as the user left it.
+    pub fn window_state(&self) -> WindowState {
+        self.window.lock().expect("the window state is not poisoned").state
+    }
+
+    /// Remembers where the window is and how big it is.
+    ///
+    /// The size of a minimized window is not remembered, because it is not
+    /// the size the window had when the user saw it.
+    pub fn remember_window(&self, width: f64, height: f64, x: f64, y: f64) {
+        let mut window = self.window.lock().expect("the window state is not poisoned");
+        window.state.width = width;
+        window.state.height = height;
+        window.state.x = x;
+        window.state.y = y;
+    }
+
+    /// Remembers whether the window is in full screen.
+    pub fn remember_fullscreen(&self, fullscreen: bool) {
+        let mut window = self.window.lock().expect("the window state is not poisoned");
+        window.state.fullscreen = fullscreen;
+    }
+
+    /// Writes the window state to the database, if it is time for a write.
+    ///
+    /// The state is written at most every few seconds, because dragging a
+    /// window sends a stream of events and the database does not have to
+    /// follow every one of them.
+    pub fn save_window_state(&self) {
+        let mut window = self.window.lock().expect("the window state is not poisoned");
+        if window.written_at.elapsed() < WINDOW_STATE_INTERVAL {
+            return;
+        }
+        window.written_at = Instant::now();
+        self.write_window_state(&window.state);
+    }
+
+    /// Writes the window state to the database right away.
+    ///
+    /// This is what happens when the window closes: the state of the last
+    /// moments must not be lost.
+    pub fn save_window_state_now(&self) {
+        let mut window = self.window.lock().expect("the window state is not poisoned");
+        window.written_at = Instant::now();
+        self.write_window_state(&window.state);
+    }
+
+    /// Puts a window state into the key-value table of the library.
+    fn write_window_state(&self, state: &WindowState) {
+        let width = state.width.to_string();
+        let height = state.height.to_string();
+        let x = state.x.to_string();
+        let y = state.y.to_string();
+        let fullscreen = if state.fullscreen { "true" } else { "false" };
+        let entries = [
+            (WINDOW_WIDTH_KEY, width),
+            (WINDOW_HEIGHT_KEY, height),
+            (WINDOW_X_KEY, x),
+            (WINDOW_Y_KEY, y),
+            (WINDOW_FULLSCREEN_KEY, fullscreen.to_string()),
+        ];
+        for (key, value) in entries {
+            if let Err(error) = self.app_settings.set(key, &value) {
+                app_logging::error(format!("the window state could not be stored: {error}"));
             }
         }
     }

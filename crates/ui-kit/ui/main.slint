@@ -125,6 +125,9 @@ export component MainWindow inherits Window {
     // The playlist list and the name dialog that opens over it.
     in-out property <bool> playlists-open: false;
     in property <[PlaylistItem]> playlist-items: [];
+    // The order the playlist list is shown in: "name_asc", "name_desc",
+    // "modified_desc" or "modified_asc".
+    in-out property <string> playlist-sort: "name_asc";
     in-out property <bool> create-playlist-open: false;
     in-out property <string> create-playlist-duplicate: "";
     // Whether the pending dialog belongs to a user playlist.
@@ -157,6 +160,7 @@ export component MainWindow inherits Window {
     callback queue-requested();
     callback playlists-requested();
     callback playlist-selected(string);
+    callback playlist-sort-selected(string);
     callback create-playlist(string);
     callback confirm-create-playlist(string);
     callback create-playlist-dismissed();
@@ -464,9 +468,11 @@ export component MainWindow inherits Window {
         width: parent.width;
         height: parent.height;
         items: root.playlist-items;
+        sort <=> root.playlist-sort;
         open <=> root.playlists-open;
         playlist-selected(id) => { root.playlist-selected(id); }
         create-requested => { root.create-playlist-open = true; }
+        sort-selected(order) => { root.playlist-sort-selected(order); }
         dismissed => { root.playlists-open = false; }
     }
 
