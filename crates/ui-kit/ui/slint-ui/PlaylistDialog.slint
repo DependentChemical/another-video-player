@@ -212,7 +212,7 @@ export component PlaylistDialog inherits Rectangle {
 
                             Text {
                                 text: "Sort by Name (Asc)";
-                                color: Theme.fg;
+                                color: root.sort == "name_asc" ? Theme.accent : Theme.fg;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -242,7 +242,7 @@ export component PlaylistDialog inherits Rectangle {
 
                             Text {
                                 text: "Sort by Name (Desc)";
-                                color: Theme.fg;
+                                color: root.sort == "name_desc" ? Theme.accent : Theme.fg;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -272,7 +272,7 @@ export component PlaylistDialog inherits Rectangle {
 
                             Text {
                                 text: "Sort by Modified (Asc)";
-                                color: Theme.fg;
+                                color: root.sort == "modified_asc" ? Theme.accent : Theme.fg;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
@@ -302,7 +302,7 @@ export component PlaylistDialog inherits Rectangle {
 
                             Text {
                                 text: "Sort by Modified (Desc)";
-                                color: Theme.fg;
+                                color: root.sort == "modified_desc" ? Theme.accent : Theme.fg;
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
