@@ -239,9 +239,6 @@ export component CloseButton inherits Rectangle {
 }
 
 // The button that opens the sorting menu.
-//
-// It carries the mark of the order the list is shown in, so the user sees
-// how the list is sorted without opening the menu.
 export component SortButton inherits Rectangle {
     // The order the list is shown in: "name_asc", "name_desc",
     // "modified_desc" or "modified_asc".
@@ -256,22 +253,7 @@ export component SortButton inherits Rectangle {
     border-color: touch.has-hover ? Theme.accent : Theme.border;
     background: touch.pressed ? Theme.elevated : (touch.has-hover ? Theme.elevated : Theme.panel);
 
-    if root.sort == "name_asc": SortByAlphaIcon {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        ink: touch.has-hover ? Theme.fg : Theme.muted;
-    }
-    if root.sort == "name_desc": SortByAlphaReversedIcon {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        ink: touch.has-hover ? Theme.fg : Theme.muted;
-    }
-    if root.sort == "modified_desc": ArrowDownIcon {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        ink: touch.has-hover ? Theme.fg : Theme.muted;
-    }
-    if root.sort == "modified_asc": ArrowUpIcon {
+    SortIcon {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         ink: touch.has-hover ? Theme.fg : Theme.muted;

@@ -164,6 +164,9 @@ export component MainWindow inherits Window {
     callback create-playlist(string);
     callback confirm-create-playlist(string);
     callback create-playlist-dismissed();
+    callback playlist-rename(string, string);
+    callback playlist-duplicate-requested(string);
+    callback playlist-delete(string);
     callback history-requested();
     callback queue-item-selected(int);
     callback queue-copy-url(string);
@@ -474,6 +477,9 @@ export component MainWindow inherits Window {
         create-requested => { root.create-playlist-open = true; }
         sort-selected(order) => { root.playlist-sort-selected(order); }
         dismissed => { root.playlists-open = false; }
+        rename-playlist(id, name) => { root.playlist-rename(id, name); }
+        duplicate-playlist(id) => { root.playlist-duplicate-requested(id); }
+        delete-playlist(id) => { root.playlist-delete(id); }
     }
 
     if root.create-playlist-open: CreatePlaylistDialog {

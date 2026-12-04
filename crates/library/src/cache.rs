@@ -560,11 +560,12 @@ impl ThumbnailCache {
     }
 
     /// Removes every image file in the cache directory that does not belong
-    /// to a row in `thumbnail_cache`, plus any scratch file left behind.
+    /// to a row in `thumbnail_cache`, plus any stray file left behind.
     ///
-    /// Files whose id is still referenced by the active queue are kept even if
+    /// Files whose id is still referenced by any playlist are kept even if
     /// their cache row is missing, so a crash that lost the row does not wipe
-    /// thumbnails that can be repaired.
+    /// thumbnails that can be repaired. In-flight `.part` scratch files are
+    /// left alone; stale ones are cleared once no download owns them.
     ///
     /// This is the start-up orphan cleanup and is meant to run in the
     /// background.
@@ -910,8 +911,16 @@ fn remove_thumbnail_files(directory: &Path, id: &str) {
 /// Every thumbnail id any playlist entry still points at.
 ///
 /// Thumbnails are shared between the active queue and every user playlist, so
-/// cleanup has to look at all their tables. Missing tables are ignored, which
-/// keeps the cache usable in tests that only create the cache schema.
+/// cleanup has to look at all their tables. History is deliberately not
+/// scanned: it keeps only remote thumbnail URLs and never renders a cached
+/// thumbnail, so it cannot keep an orphaned cache file alive. Missing tables
+/// are ignored, which keeps the cache usable in tests that only create the
+/// cache schema.
+///
+/// An entry counts as referencing a thumbnail when its `thumbnail` column
+/// names a cache id, and always when its deterministic id derived from the
+/// video URL (`thumbnail_id_for`) matches, because queue rendering falls back
+/// to that id when the column is empty or holds an old-style path.
 fn referenced_thumbnail_ids(connection: &Connection) -> rusqlite::Result<HashSet<String>> {
     let mut tables = vec!["active_queue".to_string()];
     if let Ok(mut statement) = connection.prepare("SELECT table_name FROM playlist_table")
@@ -937,6 +946,20 @@ fn referenced_thumbnail_ids(connection: &Connection) -> rusqlite::Result<HashSet
             }
             Err(error) if error.to_string().contains("no such table") => {}
             Err(error) => return Err(error),
+        }
+        // Queue rendering falls back to the deterministic id derived from the
+        // video URL when the `thumbnail` column is empty or holds an old-style
+        // path, so a cached thumbnail for a video still in the library counts
+        // as referenced. Tables without a `url` column are simply skipped.
+        let url_sql = format!("SELECT url FROM {table} WHERE url IS NOT NULL AND url <> ''");
+        if let Ok(mut statement) = connection.prepare(&url_sql)
+            && let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0))
+        {
+            ids.extend(
+                rows.flatten()
+                    .filter(|url| !url.trim().is_empty())
+                    .map(|url| ThumbnailCache::thumbnail_id_for(&url)),
+            );
         }
     }
     Ok(ids)
@@ -1405,5 +1428,299 @@ mod tests {
         assert!(!columns.iter().any(|column| column == "full_path"));
         assert!(!columns.iter().any(|column| column == "mid_path"));
         assert!(!columns.iter().any(|column| column == "small_path"));
+    }
+
+    fn cached_thumbnail(cache: &ThumbnailCache, video_url: &str, created_at: i64) -> String {
+        let id = ThumbnailCache::thumbnail_id_for(video_url);
+        write_valid_jpeg(&cache.full_file(&id));
+        write_valid_jpeg(&cache.mid_file(&id));
+        write_valid_jpeg(&cache.small_file(&id));
+        cache
+            .db
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO thumbnail_cache (thumbnail_id, source_url, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![id, video_url, created_at],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        id
+    }
+
+    fn thumbnail_row_exists(cache: &ThumbnailCache, id: &str) -> bool {
+        cache
+            .db
+            .with_connection(|connection| {
+                let count: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM thumbnail_cache WHERE thumbnail_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )?;
+                Ok(count > 0)
+            })
+            .unwrap()
+    }
+
+    fn thumbnail_files_exist(cache: &ThumbnailCache, id: &str) -> bool {
+        cache.full_file(id).is_file()
+            && cache.mid_file(id).is_file()
+            && cache.small_file(id).is_file()
+    }
+
+    #[test]
+    fn release_thumbnail_removes_row_and_files_when_unreferenced() {
+        let (cache, _temp) = test_cache();
+        let id = cached_thumbnail(&cache, "https://example.com/a", 1);
+        assert!(thumbnail_row_exists(&cache, &id));
+        assert!(thumbnail_files_exist(&cache, &id));
+
+        cache.release_thumbnail(&id).unwrap();
+
+        assert!(!thumbnail_row_exists(&cache, &id));
+        assert!(!thumbnail_files_exist(&cache, &id));
+    }
+
+    #[test]
+    fn release_thumbnail_keeps_thumbnail_still_referenced_elsewhere() {
+        let (cache, _temp) = test_cache();
+        let video_url = "https://example.com/shared";
+        let id = cached_thumbnail(&cache, video_url, 1);
+        cache
+            .db
+            .with_connection(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE active_queue (thumbnail TEXT, url TEXT NOT NULL DEFAULT '');
+                     CREATE TABLE playlist_table (table_name TEXT);
+                     CREATE TABLE playlist_other (thumbnail TEXT, url TEXT NOT NULL DEFAULT '');
+                     INSERT INTO playlist_table (table_name) VALUES ('playlist_other');",
+                )?;
+                // The same video lives in another playlist; release must keep it.
+                connection.execute(
+                    "INSERT INTO playlist_other (thumbnail, url) VALUES (?1, ?2)",
+                    params![id, video_url],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        cache.release_thumbnail(&id).unwrap();
+
+        assert!(thumbnail_row_exists(&cache, &id));
+        assert!(thumbnail_files_exist(&cache, &id));
+    }
+
+    #[test]
+    fn release_thumbnail_keeps_thumbnail_when_referenced_by_computed_id() {
+        let (cache, _temp) = test_cache();
+        let video_url = "https://example.com/null-thumbnail";
+        let id = cached_thumbnail(&cache, video_url, 1);
+        cache
+            .db
+            .with_connection(|connection| {
+                // The `thumbnail` column is empty, but rendering falls back to
+                // the deterministic id derived from the URL.
+                connection
+                    .execute_batch("CREATE TABLE active_queue (thumbnail TEXT, url TEXT);")?;
+                connection.execute(
+                    "INSERT INTO active_queue (thumbnail, url) VALUES (NULL, ?1)",
+                    params![video_url],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        cache.release_thumbnail(&id).unwrap();
+
+        assert!(thumbnail_row_exists(&cache, &id));
+        assert!(thumbnail_files_exist(&cache, &id));
+    }
+
+    #[test]
+    fn history_does_not_keep_a_thumbnail_alive() {
+        let (cache, _temp) = test_cache();
+        let id = cached_thumbnail(&cache, "https://example.com/gone", 1);
+        cache
+            .db
+            .with_connection(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE history (id_hash TEXT, url TEXT, title TEXT, thumbnail_url TEXT, uploader TEXT, position_seconds REAL, updated_at INTEGER);",
+                )?;
+                // History keeps only remote URLs and never renders cached thumbnails.
+                connection.execute(
+                    "INSERT INTO history (id_hash, url, title, thumbnail_url, uploader, position_seconds, updated_at)
+                     VALUES ('h', 'https://example.com/gone', 'gone', ?1, NULL, 0, 1)",
+                    params![format!("{id}.jpg")],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        cache.release_thumbnail(&id).unwrap();
+
+        assert!(!thumbnail_row_exists(&cache, &id));
+        assert!(!thumbnail_files_exist(&cache, &id));
+    }
+
+    #[test]
+    fn release_unreferenced_thumbnails_sweeps_orphans_but_keeps_referenced() {
+        let (cache, _temp) = test_cache();
+        let orphan = cached_thumbnail(&cache, "https://example.com/orphan", 1);
+        let referenced_url = "https://example.com/kept";
+        let referenced = cached_thumbnail(&cache, referenced_url, 1);
+        cache
+            .db
+            .with_connection(|connection| {
+                connection
+                    .execute_batch("CREATE TABLE active_queue (thumbnail TEXT, url TEXT);")?;
+                connection.execute(
+                    "INSERT INTO active_queue (thumbnail, url) VALUES (?1, ?2)",
+                    params![referenced, referenced_url],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        cache.release_unreferenced_thumbnails().unwrap();
+
+        assert!(!thumbnail_row_exists(&cache, &orphan));
+        assert!(!thumbnail_files_exist(&cache, &orphan));
+        assert!(thumbnail_row_exists(&cache, &referenced));
+        assert!(thumbnail_files_exist(&cache, &referenced));
+    }
+
+    #[test]
+    fn release_unreferenced_thumbnails_spares_very_recent_rows() {
+        let (cache, _temp) = test_cache();
+        let now = unix_time();
+        let fresh_orphan = cached_thumbnail(&cache, "https://example.com/fresh", now);
+
+        cache.release_unreferenced_thumbnails().unwrap();
+
+        // Recently created rows are kept briefly so an in-flight download is
+        // not deleted before its entry is attached.
+        assert!(thumbnail_row_exists(&cache, &fresh_orphan));
+        assert!(thumbnail_files_exist(&cache, &fresh_orphan));
+    }
+
+    #[test]
+    fn deleting_a_playlist_releases_only_its_unshared_thumbnails() {
+        let temp = tempfile::tempdir().unwrap();
+        let queue = crate::Queue::in_memory().expect("an in-memory queue opens");
+        let cache = ThumbnailCache::new(queue.database(), temp.path());
+
+        let only_here = "https://example.com/only-here";
+        let shared = "https://example.com/shared";
+        let only_id = cached_thumbnail(&cache, only_here, 1);
+        let shared_id = cached_thumbnail(&cache, shared, 1);
+
+        let playlist = queue.create_playlist("gone").expect("a playlist is created");
+        queue
+            .push_entry_to_playlist(
+                &playlist.id,
+                &crate::QueueEntry {
+                    id: 0,
+                    position: 0,
+                    url: only_here.to_string(),
+                    title: "only".to_string(),
+                    thumbnail: Some(only_id.clone()),
+                    thumbnail_url: None,
+                    thumbnail_urls: Vec::new(),
+                    uploader: None,
+                    id_hash: String::new(),
+                    current: false,
+                    resolved_source: None,
+                    resolved_at: None,
+                    selected_video: None,
+                    selected_audio: None,
+                    selected_muxed: None,
+                },
+            )
+            .expect("entry added");
+        queue.push(shared, "shared", Some(shared_id.as_str()), None, &[], None).expect("queued");
+        queue
+            .push_entry_to_playlist(
+                &playlist.id,
+                &crate::QueueEntry {
+                    id: 0,
+                    position: 1,
+                    url: shared.to_string(),
+                    title: "shared".to_string(),
+                    thumbnail: Some(shared_id.clone()),
+                    thumbnail_url: None,
+                    thumbnail_urls: Vec::new(),
+                    uploader: None,
+                    id_hash: String::new(),
+                    current: false,
+                    resolved_source: None,
+                    resolved_at: None,
+                    selected_video: None,
+                    selected_audio: None,
+                    selected_muxed: None,
+                },
+            )
+            .expect("entry added");
+
+        // Mirror the app-level delete flow: collect ids, drop the table, release.
+        let removed = queue.entries_for_playlist(&playlist.id).expect("entries read");
+        let mut ids: Vec<String> = removed
+            .iter()
+            .flat_map(|entry| {
+                let mut ids = Vec::new();
+                if let Some(id) = entry.thumbnail_id() {
+                    ids.push(id.to_string());
+                }
+                ids.push(ThumbnailCache::thumbnail_id_for(&entry.url));
+                ids
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        queue.delete_playlist(&playlist.id).expect("playlist deleted");
+        for id in &ids {
+            cache.release_thumbnail(id).expect("release works");
+        }
+        cache.release_unreferenced_thumbnails().expect("sweep works");
+
+        assert!(!thumbnail_row_exists(&cache, &only_id), "playlist-only thumbnail removed");
+        assert!(!thumbnail_files_exist(&cache, &only_id));
+        assert!(thumbnail_row_exists(&cache, &shared_id), "thumbnail shared with queue kept");
+        assert!(thumbnail_files_exist(&cache, &shared_id));
+    }
+
+    #[test]
+    fn clearing_a_playlist_releases_orphaned_thumbnails() {
+        let temp = tempfile::tempdir().unwrap();
+        let queue = crate::Queue::in_memory().expect("an in-memory queue opens");
+        let cache = ThumbnailCache::new(queue.database(), temp.path());
+
+        let url = "https://example.com/only";
+        let id = cached_thumbnail(&cache, url, 1);
+        queue.push(url, "only", Some(id.as_str()), None, &[], None).expect("queued");
+
+        let removed = queue.clear().expect("clear works");
+        assert_eq!(removed.len(), 1);
+        let mut ids: Vec<String> = removed
+            .iter()
+            .flat_map(|entry| {
+                let mut ids = Vec::new();
+                if let Some(id) = entry.thumbnail_id() {
+                    ids.push(id.to_string());
+                }
+                ids.push(ThumbnailCache::thumbnail_id_for(&entry.url));
+                ids
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        for id in &ids {
+            cache.release_thumbnail(id).expect("release works");
+        }
+        cache.release_unreferenced_thumbnails().expect("sweep works");
+
+        assert!(!thumbnail_row_exists(&cache, &id));
+        assert!(!thumbnail_files_exist(&cache, &id));
+        assert!(queue.entries().expect("entries read").is_empty());
     }
 }

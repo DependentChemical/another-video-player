@@ -1,0 +1,85 @@
+import { Theme } from "../theme.slint";
+import { FlatButton } from "../widgets.slint";
+
+// Asks once before a playlist and everything in it is deleted.
+//
+// The message names the playlist and how many videos it holds. Cancel keeps
+// everything; a click outside also cancels.
+export component ConfirmDeletePlaylistDialog inherits Rectangle {
+    in-out property <bool> open: false;
+    in property <string> playlist-name: "";
+    in property <int> video-count: 0;
+    callback confirm();
+    callback cancelled();
+
+    background: #000000aa;
+
+    TouchArea {
+        clicked => {
+            root.open = false;
+            root.cancelled();
+        }
+    }
+
+    panel := Rectangle {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: min(root.width - 40px, 420px);
+        height: body.preferred-height;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.panel;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #000000c0;
+
+        TouchArea { }
+
+        body := VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            Text {
+                text: "Delete Playlist";
+                color: Theme.fg;
+                font-size: 18px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: "Confirm delete " + root.playlist-name + " playlist? This will delete "
+                    + root.video-count + " videos.";
+                color: Theme.fg;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                FlatButton {
+                    width: 90px;
+                    height: 34px;
+                    label: "Cancel";
+                    clicked => {
+                        root.open = false;
+                        root.cancelled();
+                    }
+                }
+
+                FlatButton {
+                    width: 90px;
+                    height: 34px;
+                    label: "Delete";
+                    primary: true;
+                    clicked => {
+                        root.open = false;
+                        root.confirm();
+                    }
+                }
+            }
+        }
+    }
+}

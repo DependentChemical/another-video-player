@@ -284,6 +284,8 @@ pub struct PlaylistListEntry {
     pub active: bool,
     /// Whether this is the built-in active queue.
     pub is_active_queue: bool,
+    /// How many videos the playlist holds.
+    pub video_count: i64,
 }
 
 /// The order the playlist list is shown in.
@@ -783,6 +785,7 @@ impl PlayerUi {
                 name: display_title(&playlist.name).as_ref().into(),
                 active: playlist.active,
                 is_active_queue: playlist.is_active_queue,
+                video_count: playlist.video_count as i32,
             })
             .collect();
         self.window.set_playlist_items(slint::ModelRc::new(slint::VecModel::from(items)));
@@ -1182,6 +1185,27 @@ impl PlayerUi {
         self.window.on_create_playlist_dismissed(handler);
     }
 
+    /// Called when the user renames a playlist.
+    ///
+    /// The arguments are the playlist id and the new name.
+    pub fn on_playlist_rename(&self, handler: impl Fn(String, String) + 'static) {
+        self.window.on_playlist_rename(move |id, name| handler(id.to_string(), name.to_string()));
+    }
+
+    /// Called when the user asks to duplicate a playlist.
+    ///
+    /// The argument is the id of the source playlist.
+    pub fn on_playlist_duplicate_requested(&self, handler: impl Fn(String) + 'static) {
+        self.window.on_playlist_duplicate_requested(move |id| handler(id.to_string()));
+    }
+
+    /// Called when the user confirms deleting a playlist.
+    ///
+    /// The argument is the playlist id.
+    pub fn on_playlist_delete(&self, handler: impl Fn(String) + 'static) {
+        self.window.on_playlist_delete(move |id| handler(id.to_string()));
+    }
+
     /// Called when the user adds a queue entry to another playlist.
     ///
     /// The arguments are the entry id and the target playlist id.
@@ -1369,12 +1393,14 @@ mod tests {
                 name: "Active Queue".to_string(),
                 active: false,
                 is_active_queue: true,
+                video_count: 0,
             },
             PlaylistListEntry {
                 id: "p1".to_string(),
                 name: "Mix".to_string(),
                 active: true,
                 is_active_queue: false,
+                video_count: 3,
             },
         ];
 
