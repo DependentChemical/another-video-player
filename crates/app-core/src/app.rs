@@ -1986,6 +1986,63 @@ impl App {
         })
     }
 
+    /// Renames a user playlist.
+    pub fn rename_playlist(
+        &self,
+        playlist_id: &str,
+        name: &str,
+    ) -> Result<library::PlaylistInfo, String> {
+        app_logging::notice(format!("user renamed playlist id={playlist_id} name=\"{name}\""));
+        self.queue.rename_playlist(playlist_id, name).map_err(|error| {
+            app_logging::error(format!(
+                "the playlist id={playlist_id} could not be renamed: {error}"
+            ));
+            error.to_string()
+        })
+    }
+
+    /// Deletes a user playlist and everything in it.
+    pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), String> {
+        app_logging::notice(format!("user deleted playlist id={playlist_id}"));
+        match self.queue.delete_playlist(playlist_id) {
+            Ok(()) => {
+                // Thumbnails the deleted playlist referenced may now be orphaned.
+                if let Err(error) = self.cache.release_unreferenced_thumbnails() {
+                    app_logging::warning(format!(
+                        "the thumbnail cache could not be cleared: {error}"
+                    ));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "the playlist id={playlist_id} could not be deleted: {error}"
+                ));
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// Copies every entry of one playlist into another.
+    ///
+    /// Used when a playlist is duplicated; the source is left unchanged.
+    pub fn copy_playlist_entries(&self, source_id: &str, target_id: &str) -> bool {
+        match self.queue.copy_playlist_entries(source_id, target_id) {
+            Ok(copied) => {
+                app_logging::notice(format!(
+                    "user duplicated a playlist: source={source_id} target={target_id} copied={copied}"
+                ));
+                true
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "the playlist contents could not be copied: source={source_id} target={target_id} error={error}"
+                ));
+                false
+            }
+        }
+    }
+
     /// Copies an entry of the active playlist into `playlist_id`.
     ///
     /// The copy keeps the URL, the details and the cached thumbnail, so adding

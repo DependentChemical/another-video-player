@@ -27,6 +27,14 @@ pub const ACTIVE_QUEUE_NAME: &str = "Active Queue";
 /// The table that lists every user playlist and its metadata.
 const PLAYLIST_TABLE: &str = "playlist_table";
 
+/// The single-row table that remembers when the built-in active queue last
+/// changed.
+///
+/// The active queue has no metadata row of its own, so its table-level last
+/// modification time lives here. Stored as a Unix timestamp (seconds since
+/// the epoch, UTC), which carries both the date and the time.
+const ACTIVE_QUEUE_META_TABLE: &str = "active_queue_meta";
+
 /// The single-row table that remembers which playlist the player is on.
 const PLAYER_TABLE: &str = "player";
 
@@ -90,8 +98,10 @@ pub struct PlaylistInfo {
     /// Unix timestamp when the playlist was created, or zero for the active
     /// queue.
     pub created_at: i64,
-    /// Unix timestamp when the playlist was last changed, or zero for the
-    /// active queue.
+    /// Unix timestamp (seconds since the epoch, UTC) when the playlist was
+    /// last changed. Stored as a full date + time. The active queue tracks
+    /// its own last modification time; a queue that was never modified reads
+    /// as zero (unmodified since the epoch).
     pub updated_at: i64,
     /// The database id of the entry that plays now, when one does.
     pub current_entry_id: Option<i64>,
@@ -99,6 +109,8 @@ pub struct PlaylistInfo {
     pub active: bool,
     /// Whether this is the built-in active queue rather than a user playlist.
     pub is_active_queue: bool,
+    /// How many videos the playlist holds.
+    pub video_count: i64,
 }
 
 /// One item of the active queue.
@@ -220,8 +232,14 @@ impl Queue {
                         resolved_at INTEGER,
                         selected_video TEXT,
                         selected_audio TEXT,
-                        selected_muxed TEXT
+                        selected_muxed TEXT,
+                        updated_at INTEGER NOT NULL DEFAULT 0
                     );
+                    CREATE TABLE IF NOT EXISTS active_queue_meta (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        updated_at INTEGER NOT NULL DEFAULT 0
+                    );
+                    INSERT OR IGNORE INTO active_queue_meta (id, updated_at) VALUES (1, 0);
                     CREATE TABLE IF NOT EXISTS thumbnail_cache (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         thumbnail_id TEXT NOT NULL UNIQUE,
@@ -261,6 +279,11 @@ impl Queue {
                 ensure_column(connection, "selected_video", "TEXT")?;
                 ensure_column(connection, "selected_audio", "TEXT")?;
                 ensure_column(connection, "selected_muxed", "TEXT")?;
+                // Last modification time of the queue. A database written
+                // before this column existed has no tracking, so it is
+                // treated as unmodified since the epoch; any later change
+                // overwrites it. Stored as a full timestamp (date + time).
+                ensure_column(connection, "updated_at", "INTEGER NOT NULL DEFAULT 0")?;
                 // Create indexes after columns exist
                 connection.execute_batch(
                     "CREATE INDEX IF NOT EXISTS active_queue_position
@@ -291,8 +314,20 @@ impl Queue {
                     if is_safe_table_name(&table) {
                         create_queue_table(connection, &table)?;
                         ensure_table_column(connection, &table, "thumbnail_urls", "TEXT")?;
+                        ensure_table_column(
+                            connection,
+                            &table,
+                            "updated_at",
+                            "INTEGER NOT NULL DEFAULT 0",
+                        )?;
                     }
                 }
+                // A value recorded as a date with no time is read as noon
+                // (12:00) on that date; any later modification overwrites it.
+                // Everything is stored as a full timestamp, date + time.
+                normalize_date_only_modified_at(connection, ACTIVE_QUEUE_TABLE)?;
+                normalize_date_only_modified_at(connection, ACTIVE_QUEUE_META_TABLE)?;
+                normalize_date_only_modified_at(connection, PLAYLIST_TABLE)?;
                 Ok(())
             })
             .map_err(Error::from)
@@ -1147,28 +1182,37 @@ impl Queue {
     ///
     /// The built-in active queue is part of the list and is sorted like
     /// every other playlist, so one order applies to the whole list. Its
-    /// modification time is zero, because the queue itself keeps no date.
+    /// modification time is tracked like any playlist's.
     pub fn playlists_in_order(&self, order: PlaylistOrder) -> Result<Vec<PlaylistInfo>, Error> {
         self.db
             .with_connection(|connection| {
                 let active_id = active_playlist_id_in(connection)?;
                 let mut playlists = Vec::new();
+                let active_queue_updated_at: i64 = connection
+                    .query_row(
+                        &format!("SELECT updated_at FROM {ACTIVE_QUEUE_META_TABLE} WHERE id = 1"),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
                 playlists.push(PlaylistInfo {
                     id: ACTIVE_QUEUE_ID.to_string(),
                     name: ACTIVE_QUEUE_NAME.to_string(),
                     table: ACTIVE_QUEUE_TABLE.to_string(),
                     created_at: 0,
-                    updated_at: 0,
+                    updated_at: active_queue_updated_at,
                     current_entry_id: current_entry_id_in(connection, ACTIVE_QUEUE_TABLE)?,
                     active: active_id.is_none(),
                     is_active_queue: true,
+                    video_count: table_count_in(connection, ACTIVE_QUEUE_TABLE)?,
                 });
 
                 let mut statement = connection.prepare(&format!(
                     "SELECT id, name, table_name, created_at, updated_at, current_entry_id
                      FROM {PLAYLIST_TABLE}"
                 ))?;
-                let rows = statement.query_map([], |row| {
+                let mut rows = statement.query_map([], |row| {
                     let id: String = row.get(0)?;
                     Ok(PlaylistInfo {
                         active: active_id.as_deref() == Some(id.as_str()),
@@ -1179,9 +1223,19 @@ impl Queue {
                         updated_at: row.get(4)?,
                         current_entry_id: row.get(5)?,
                         is_active_queue: false,
+                        video_count: 0,
                     })
                 })?;
-                playlists.extend(rows.collect::<Result<Vec<_>, _>>()?);
+                let mut user_playlists = Vec::new();
+                while let Some(playlist) = rows.next().transpose()? {
+                    user_playlists.push(playlist);
+                }
+                drop(rows);
+                drop(statement);
+                for playlist in &mut user_playlists {
+                    playlist.video_count = table_count_in(connection, &playlist.table)?;
+                }
+                playlists.extend(user_playlists);
                 sort_playlists(&mut playlists, order);
                 Ok(playlists)
             })
@@ -1267,6 +1321,7 @@ impl Queue {
                     current_entry_id: None,
                     active: false,
                     is_active_queue: false,
+                    video_count: 0,
                 })
             })
             .map_err(Error::from);
@@ -1283,6 +1338,130 @@ impl Queue {
             )),
         }
         result
+    }
+
+    /// Renames a user playlist.
+    ///
+    /// The name is trimmed and must not be empty. The reserved active queue
+    /// name is rejected, like at creation. Renaming is a modification, so
+    /// the playlist's modification time moves to now. The built-in active
+    /// queue cannot be renamed.
+    pub fn rename_playlist(&self, playlist_id: &str, name: &str) -> Result<PlaylistInfo, Error> {
+        let name = name.trim();
+        if playlist_id == ACTIVE_QUEUE_ID {
+            return Err(Error::Playlist("the active queue cannot be renamed".to_string()));
+        }
+        if name.is_empty() {
+            return Err(Error::Playlist("a playlist needs a name".to_string()));
+        }
+        if name.eq_ignore_ascii_case(ACTIVE_QUEUE_NAME) {
+            return Err(Error::Playlist(format!(
+                "\"{ACTIVE_QUEUE_NAME}\" is reserved for the active queue"
+            )));
+        }
+        let result = self
+            .db
+            .with_connection(|connection| {
+                let table = playlist_table_in(connection, playlist_id)?;
+                let now = unix_time();
+                connection.execute(
+                    &format!(
+                        "UPDATE {PLAYLIST_TABLE} SET name = ?2, updated_at = ?3 WHERE id = ?1"
+                    ),
+                    params![playlist_id, name, now],
+                )?;
+                let info = connection.query_row(
+                    &format!(
+                        "SELECT id, name, table_name, created_at, updated_at, current_entry_id
+                         FROM {PLAYLIST_TABLE} WHERE id = ?1"
+                    ),
+                    params![playlist_id],
+                    |row| {
+                        Ok(PlaylistInfo {
+                            id: row.get(0)?,
+                            name: row.get(1)?,
+                            table: row.get(2)?,
+                            created_at: row.get(3)?,
+                            updated_at: row.get(4)?,
+                            current_entry_id: row.get(5)?,
+                            active: false,
+                            is_active_queue: false,
+                            video_count: 0,
+                        })
+                    },
+                )?;
+                let video_count = table_count_in(connection, &table)?;
+                let active_id = active_playlist_id_in(connection)?;
+                Ok(PlaylistInfo {
+                    active: active_id.as_deref() == Some(info.id.as_str()),
+                    video_count,
+                    ..info
+                })
+            })
+            .map_err(Error::from);
+        match &result {
+            Ok(info) => app_logging::notice(format!(
+                "queue edit: op=rename_playlist playlist_id={playlist_id} name=\"{}\"",
+                info.name.replace('"', "'")
+            )),
+            Err(error) => app_logging::error(format!(
+                "queue edit failed: op=rename_playlist playlist_id={playlist_id} error={error}"
+            )),
+        }
+        result
+    }
+
+    /// Deletes a user playlist and everything in it.
+    ///
+    /// The playlist's own table is dropped and its listing row removed. When
+    /// the player was on the deleted playlist it is put back on the built-in
+    /// active queue. The built-in active queue cannot be deleted.
+    pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), Error> {
+        if playlist_id == ACTIVE_QUEUE_ID {
+            return Err(Error::Playlist("the active queue cannot be deleted".to_string()));
+        }
+        let result = self
+            .db
+            .with_connection(|connection| {
+                let table = playlist_table_in(connection, playlist_id)?;
+                let transaction = connection.unchecked_transaction()?;
+                transaction.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
+                transaction.execute(
+                    &format!("DELETE FROM {PLAYLIST_TABLE} WHERE id = ?1"),
+                    params![playlist_id],
+                )?;
+                transaction.execute(
+                    &format!("UPDATE {PLAYER_TABLE} SET playlist_id = NULL WHERE playlist_id = ?1"),
+                    params![playlist_id],
+                )?;
+                transaction.commit()?;
+                Ok(())
+            })
+            .map_err(Error::from);
+        match &result {
+            Ok(()) => app_logging::notice(format!(
+                "queue edit: op=delete_playlist playlist_id={playlist_id}"
+            )),
+            Err(error) => app_logging::error(format!(
+                "queue edit failed: op=delete_playlist playlist_id={playlist_id} error={error}"
+            )),
+        }
+        result
+    }
+
+    /// Copies every entry of one playlist into another, in order.
+    ///
+    /// The copy keeps all details, like [`Queue::push_entry_to_playlist`];
+    /// the source is not changed. The target's current mark lands on its
+    /// first entry when it was empty.
+    pub fn copy_playlist_entries(&self, source_id: &str, target_id: &str) -> Result<usize, Error> {
+        let entries = self.entries_for_playlist(source_id)?;
+        let mut copied = 0;
+        for entry in &entries {
+            self.push_entry_to_playlist(target_id, entry)?;
+            copied += 1;
+        }
+        Ok(copied)
     }
 
     /// Copies one entry into another playlist.
@@ -1520,7 +1699,8 @@ fn create_queue_table(connection: &Connection, table: &str) -> rusqlite::Result<
             resolved_at INTEGER,
             selected_video TEXT,
             selected_audio TEXT,
-            selected_muxed TEXT
+            selected_muxed TEXT,
+            updated_at INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS {table}_position ON {table}(position);
         CREATE INDEX IF NOT EXISTS {table}_id_hash ON {table}(id_hash);"
@@ -1541,8 +1721,8 @@ fn insert_entry(connection: &Connection, table: &str, entry: &QueueEntry) -> rus
         &format!(
             "INSERT INTO {table}
              (position, url, title, thumbnail, thumbnail_url, thumbnail_urls, uploader, id_hash, current,
-              resolved_source, resolved_at, selected_video, selected_audio, selected_muxed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+              resolved_source, resolved_at, selected_video, selected_audio, selected_muxed, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
         ),
         params![
             entry.position,
@@ -1559,6 +1739,7 @@ fn insert_entry(connection: &Connection, table: &str, entry: &QueueEntry) -> rus
             entry.selected_video,
             entry.selected_audio,
             entry.selected_muxed,
+            unix_time(),
         ],
     )?;
     Ok(())
@@ -1655,6 +1836,11 @@ fn table_for_playlist(connection: &Connection, playlist_id: &str) -> rusqlite::R
     Ok(table)
 }
 
+/// How many entries a queue table holds.
+fn table_count_in(connection: &Connection, table: &str) -> rusqlite::Result<i64> {
+    connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
+}
+
 /// The database id of the entry that is current in `table`.
 fn current_entry_id_in(connection: &Connection, table: &str) -> rusqlite::Result<Option<i64>> {
     connection
@@ -1671,7 +1857,20 @@ fn current_entry_id_in(connection: &Connection, table: &str) -> rusqlite::Result
 /// The active queue is not listed in `playlist_table`, so it has nothing to
 /// update.
 fn touch_current(connection: &Connection, table: &str) -> rusqlite::Result<()> {
+    let now = unix_time();
     if table == ACTIVE_QUEUE_TABLE {
+        // The built-in queue is not listed in `playlist_table`, so its
+        // last-modified time is tracked per row and table-wide. The
+        // table-wide value is what playlist sorting reads, so an empty
+        // queue still remembers when it last changed.
+        connection.execute(&format!("UPDATE {table} SET updated_at = ?1"), params![now])?;
+        connection.execute(
+            &format!(
+                "INSERT INTO {ACTIVE_QUEUE_META_TABLE} (id, updated_at) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at"
+            ),
+            params![now],
+        )?;
         return Ok(());
     }
     let current = current_entry_id_in(connection, table)?;
@@ -1679,7 +1878,7 @@ fn touch_current(connection: &Connection, table: &str) -> rusqlite::Result<()> {
         &format!(
             "UPDATE {PLAYLIST_TABLE} SET updated_at = ?2, current_entry_id = ?3 WHERE table_name = ?1"
         ),
-        params![table, unix_time(), current],
+        params![table, now, current],
     )?;
     Ok(())
 }
@@ -1781,6 +1980,27 @@ fn opt_str(value: Option<&str>) -> String {
 
 fn opt_i64(value: Option<i64>) -> String {
     value.map(|value| value.to_string()).unwrap_or_else(|| "<none>".to_string())
+}
+
+/// Rewrites date-only modification values to noon (12:00) on that date.
+///
+/// An older database may have recorded `updated_at` as a `YYYY-MM-DD` date
+/// without a time; those values are read as noon and stored as a full Unix
+/// timestamp. Rows with a complete timestamp, with no value, or with the
+/// epoch default are left untouched.
+fn normalize_date_only_modified_at(connection: &Connection, table: &str) -> rusqlite::Result<()> {
+    connection.execute(
+        &format!(
+            "UPDATE {table}
+             SET updated_at = CAST(strftime('%s', updated_at || ' 12:00:00') AS INTEGER)
+             WHERE typeof(updated_at) = 'text'
+               AND length(updated_at) = 10
+               AND updated_at GLOB '????-??-??'
+               AND strftime('%s', updated_at || ' 12:00:00') IS NOT NULL"
+        ),
+        [],
+    )?;
+    Ok(())
 }
 
 /// Adds a column to an existing queue database when an older app created it.
@@ -2126,6 +2346,89 @@ mod tests {
     }
 
     #[test]
+    fn an_old_queue_without_modification_tracking_is_unmodified_since_epoch() {
+        let db = database::Database::in_memory().expect("database opens");
+        db.with_connection(|connection| {
+            connection.execute_batch(
+                "CREATE TABLE active_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    position INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    thumbnail TEXT,
+                    current INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO active_queue (position, url, title, current)
+                    VALUES (0, 'https://example.com/a', 'A', 1);",
+            )?;
+            Ok(())
+        })
+        .expect("legacy schema created");
+        let queue = Queue { db };
+        queue.migrate().expect("legacy schema migrates");
+
+        let playlists =
+            queue.playlists_in_order(PlaylistOrder::ModifiedAsc).expect("playlists work");
+        let active = playlists.iter().find(|entry| entry.is_active_queue).expect("active queue");
+        assert_eq!(active.updated_at, 0, "nothing tracked means unmodified since the epoch");
+        assert_eq!(active.video_count, 1, "existing entries are still counted");
+
+        // The first real modification overwrites the epoch assumption.
+        queue.set_current(1).expect("set current works");
+        let playlists =
+            queue.playlists_in_order(PlaylistOrder::ModifiedAsc).expect("playlists work");
+        let active = playlists.iter().find(|entry| entry.is_active_queue).expect("active queue");
+        assert!(active.updated_at > 0);
+    }
+
+    #[test]
+    fn a_date_only_modification_is_read_as_noon() {
+        let db = database::Database::in_memory().expect("database opens");
+        db.with_connection(|connection| {
+            connection.execute_batch(
+                "CREATE TABLE active_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    position INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    current INTEGER NOT NULL DEFAULT 0
+                );",
+            )?;
+            Ok(())
+        })
+        .expect("legacy schema created");
+        let queue = Queue { db };
+        queue.migrate().expect("legacy schema migrates");
+
+        // Simulate an older tracker that recorded only a date, no time.
+        queue
+            .db
+            .with_connection(|connection| {
+                connection.execute(
+                    "UPDATE active_queue_meta SET updated_at = '2023-04-05' WHERE id = 1",
+                    [],
+                )
+            })
+            .expect("date-only value written");
+        // Re-running migration normalizes it.
+        queue.migrate().expect("migration re-runs");
+
+        let updated_at = queue
+            .db
+            .with_connection(|connection| {
+                connection.query_row(
+                    "SELECT updated_at FROM active_queue_meta WHERE id = 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .expect("value read");
+        // 2023-04-05 12:00:00 UTC.
+        assert_eq!(updated_at, 1_680_696_000, "a date without a time is read as 12:00");
+        // Half a day past midnight UTC on that date.
+        assert_eq!(updated_at % 86_400, 43_200);
+    }
+
+    #[test]
     fn clear_empties_the_queue() {
         let queue = queue();
         queue.push("https://example.com/a", "A", None, None, &[], None).expect("push works");
@@ -2250,6 +2553,180 @@ mod tests {
         }
         assert_eq!(PlaylistOrder::parse("something else"), None);
         assert_eq!(PlaylistOrder::default(), PlaylistOrder::NameAsc);
+    }
+
+    #[test]
+    fn the_active_queue_reports_its_own_modification_time() {
+        let queue = queue();
+        let created = queue.create_playlist("Other").expect("create works");
+        // A fresh active queue counts as unmodified since the epoch, and
+        // sorts accordingly.
+        let before = queue.playlists_in_order(PlaylistOrder::ModifiedAsc).expect("playlists work");
+        assert_eq!(before[0].name, ACTIVE_QUEUE_NAME);
+        assert_eq!(before[0].updated_at, 0);
+
+        queue.push("https://example.com/a", "A", None, None, &[], None).expect("push works");
+        let after = queue.playlists_in_order(PlaylistOrder::ModifiedDesc).expect("playlists work");
+        let active = after.iter().find(|playlist| playlist.is_active_queue).expect("active queue");
+        assert!(active.updated_at > 0, "active queue modification time is tracked");
+        assert!(active.updated_at >= created.updated_at);
+        assert_eq!(active.video_count, 1);
+    }
+
+    #[test]
+    fn modifying_the_active_queue_moves_it_in_modification_order() {
+        let queue = queue();
+        let playlist = queue.create_playlist("Other").expect("create works");
+        // The user playlist was created just now; touching the active queue
+        // afterwards makes it the most recently modified of the two.
+        queue.push("https://example.com/a", "A", None, None, &[], None).expect("push works");
+        let ordered =
+            queue.playlists_in_order(PlaylistOrder::ModifiedDesc).expect("playlists work");
+        assert_eq!(ordered[0].name, ACTIVE_QUEUE_NAME);
+        assert!(ordered.iter().any(|entry| entry.id == playlist.id));
+    }
+
+    #[test]
+    fn clearing_the_active_queue_still_records_the_modification() {
+        let queue = queue();
+        queue.push("https://example.com/a", "A", None, None, &[], None).expect("push works");
+        queue.clear().expect("clear works");
+        let ordered = queue.playlists_in_order(PlaylistOrder::ModifiedAsc).expect("playlists work");
+        let active =
+            ordered.iter().find(|playlist| playlist.is_active_queue).expect("active queue");
+        assert!(active.updated_at > 0);
+        assert_eq!(active.video_count, 0);
+    }
+
+    #[test]
+    fn a_playlist_can_be_renamed() {
+        let queue = queue();
+        let playlist = queue.create_playlist("Old name").expect("create works");
+
+        let renamed = queue.rename_playlist(&playlist.id, "  New name  ").expect("rename works");
+
+        assert_eq!(renamed.name, "New name");
+        assert_eq!(renamed.id, playlist.id);
+        let listed = queue.playlists().expect("playlists work");
+        assert!(listed.iter().any(|entry| entry.name == "New name"));
+        assert!(!listed.iter().any(|entry| entry.name == "Old name"));
+    }
+
+    #[test]
+    fn renaming_rejects_empty_reserved_and_unknown() {
+        let queue = queue();
+        let playlist = queue.create_playlist("Mix").expect("create works");
+        assert!(matches!(queue.rename_playlist(&playlist.id, "   "), Err(Error::Playlist(_))));
+        assert!(matches!(
+            queue.rename_playlist(&playlist.id, "Active Queue"),
+            Err(Error::Playlist(_))
+        ));
+        assert!(matches!(
+            queue.rename_playlist(&playlist.id, "active queue"),
+            Err(Error::Playlist(_))
+        ));
+        assert!(matches!(queue.rename_playlist(ACTIVE_QUEUE_ID, "X"), Err(Error::Playlist(_))));
+        assert!(matches!(queue.rename_playlist("nope", "X"), Err(Error::Database(_))));
+    }
+
+    #[test]
+    fn a_playlist_can_be_deleted() {
+        let queue = queue();
+        let playlist = queue.create_playlist("Gone").expect("create works");
+        queue
+            .push_entry_to_playlist(
+                &playlist.id,
+                &QueueEntry {
+                    id: 0,
+                    position: 0,
+                    url: "https://example.com/a".to_string(),
+                    title: "A".to_string(),
+                    thumbnail: None,
+                    thumbnail_url: None,
+                    thumbnail_urls: Vec::new(),
+                    uploader: None,
+                    id_hash: String::new(),
+                    current: false,
+                    resolved_source: None,
+                    resolved_at: None,
+                    selected_video: None,
+                    selected_audio: None,
+                    selected_muxed: None,
+                },
+            )
+            .expect("add works");
+
+        queue.delete_playlist(&playlist.id).expect("delete works");
+
+        let listed = queue.playlists().expect("playlists work");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_active_queue);
+        let leftovers = queue.entries_for_playlist(&playlist.id);
+        assert!(leftovers.is_err(), "the playlist table is gone");
+    }
+
+    #[test]
+    fn deleting_the_active_playlist_returns_to_the_queue() {
+        let queue = queue();
+        let playlist = queue.create_playlist("Gone").expect("create works");
+        queue.select_playlist(&playlist.id).expect("select works");
+        assert_eq!(queue.active_playlist_id().expect("active id works"), Some(playlist.id.clone()));
+
+        queue.delete_playlist(&playlist.id).expect("delete works");
+
+        assert_eq!(queue.active_playlist_id().expect("active id works"), None);
+    }
+
+    #[test]
+    fn the_active_queue_cannot_be_deleted() {
+        let queue = queue();
+        assert!(matches!(queue.delete_playlist(ACTIVE_QUEUE_ID), Err(Error::Playlist(_))));
+    }
+
+    #[test]
+    fn a_playlist_can_be_duplicated_with_its_contents() {
+        let queue = queue();
+        let source = queue.create_playlist("Source").expect("create works");
+        queue
+            .push_entry_to_playlist(
+                &source.id,
+                &QueueEntry {
+                    id: 0,
+                    position: 0,
+                    url: "https://example.com/a".to_string(),
+                    title: "A".to_string(),
+                    thumbnail: None,
+                    thumbnail_url: None,
+                    thumbnail_urls: Vec::new(),
+                    uploader: None,
+                    id_hash: String::new(),
+                    current: false,
+                    resolved_source: None,
+                    resolved_at: None,
+                    selected_video: None,
+                    selected_audio: None,
+                    selected_muxed: None,
+                },
+            )
+            .expect("add works");
+
+        let target = queue.create_playlist("Copy").expect("create works");
+        let copied = queue.copy_playlist_entries(&source.id, &target.id).expect("copy works");
+
+        assert_eq!(copied, 1);
+        let entries = queue.entries_for_playlist(&target.id).expect("entries work");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, "https://example.com/a");
+        assert_eq!(queue.entries_for_playlist(&source.id).expect("source works").len(), 1);
+    }
+
+    #[test]
+    fn video_counts_are_reported() {
+        let queue = queue();
+        queue.push("https://example.com/a", "A", None, None, &[], None).expect("push works");
+        let playlists = queue.playlists().expect("playlists work");
+        let active = playlists.iter().find(|entry| entry.is_active_queue).expect("active queue");
+        assert_eq!(active.video_count, 1);
     }
 
     /// Gives a playlist a known modification time.

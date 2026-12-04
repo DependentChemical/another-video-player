@@ -1,9 +1,11 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import {
-    CloseButton, FlatButton, PlayIcon, SortButton
+    CloseButton, DeleteIcon, FlatButton, MoreIcon, PlayIcon, SortButton
 } from "../widgets.slint";
 import { PlaylistItem } from "types.slint";
+import { ConfirmDeletePlaylistDialog } from "ConfirmDeletePlaylistDialog.slint";
+import { RenamePlaylistDialog } from "RenamePlaylistDialog.slint";
 
 // The list of every playlist, shown from the sidebar.
 //
@@ -12,6 +14,10 @@ import { PlaylistItem } from "types.slint";
 //
 // The order of the list is the one the user asked for last time. The button
 // in the upper right corner opens a menu with the four orders.
+//
+// Rows match the video rows of the queue dialog: a fixed column on the right
+// edge holds a three-dot options button and, for user playlists, a delete
+// button. The three-dot menu offers renaming and duplicating.
 export component PlaylistDialog inherits Rectangle {
     in-out property <bool> open: false;
     in property <[PlaylistItem]> items: [];
@@ -22,15 +28,47 @@ export component PlaylistDialog inherits Rectangle {
     callback create-requested();
     callback sort-selected(string);
     callback dismissed();
+    // A playlist was renamed; `name` is the new name.
+    callback rename-playlist(string, string);
+    // The user asked to duplicate a playlist; `id` is the source playlist.
+    callback duplicate-playlist(string);
+    // A playlist was confirmed for deletion.
+    callback delete-playlist(string);
 
     private property <bool> sort-menu-open: false;
     private property <length> menu-anchor-x: 0px;
     private property <length> menu-anchor-y: 0px;
 
-    // The menu goes away with the dialog, so it is never left open.
+    // The three-dot options menu, hanging below the button that opened it.
+    private property <bool> options-menu-open: false;
+    private property <string> menu-playlist-id: "";
+    private property <string> menu-playlist-name: "";
+    private property <bool> menu-is-active-queue: false;
+    private property <int> menu-video-count: 0;
+    private property <length> options-anchor-x: 0px;
+    private property <length> options-anchor-y: 0px;
+
+    // Renaming asks for a new name in a small modal that only Cancel and
+    // Confirm close.
+    private property <bool> rename-open: false;
+    private property <string> rename-id: "";
+    private property <string> rename-name: "";
+
+    // Deleting asks once, with the number of videos at stake.
+    private property <bool> delete-confirm-open: false;
+    private property <string> delete-id: "";
+    private property <string> delete-name: "";
+    private property <int> delete-video-count: 0;
+
+    private property <length> button-size: 32px;
+
+    // The menus go away with the dialog, so they are never left open.
     changed open => {
         if !self.open {
             self.sort-menu-open = false;
+            self.options-menu-open = false;
+            self.rename-open = false;
+            self.delete-confirm-open = false;
         }
     }
 
@@ -103,53 +141,123 @@ export component PlaylistDialog inherits Rectangle {
                     spacing: 4px;
                     padding-right: 12px;
 
-                    for item in root.items: Rectangle {
+                    for item in root.items: row := Rectangle {
                         height: 52px;
                         border-radius: 8px;
                         background: item.active
                             ? Theme.elevated
-                            : (touch.has-hover ? Theme.elevated : transparent);
+                            : ((touch.has-hover || option-touch.has-hover)
+                                ? Theme.elevated : transparent);
 
+                        // Same structure as a video row in the queue dialog:
+                        // the name area opens the playlist, the buttons in
+                        // their own fixed column sit at the right edge.
                         HorizontalLayout {
                             padding-left: 12px;
                             padding-right: 12px;
                             spacing: 10px;
                             cross-axis-alignment: center;
 
-                            Rectangle {
-                                width: 16px;
-                                height: 16px;
+                            clickable := Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
                                 background: transparent;
 
-                                if item.active: PlayIcon {
-                                    width: 16px;
-                                    height: 16px;
-                                    ink: Theme.accent;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    cross-axis-alignment: center;
+
+                                    Rectangle {
+                                        width: 16px;
+                                        height: 16px;
+                                        background: transparent;
+
+                                        if item.active: PlayIcon {
+                                            width: 16px;
+                                            height: 16px;
+                                            ink: Theme.accent;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: item.name;
+                                        color: Theme.fg;
+                                        font-size: 14px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        wrap: no-wrap;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                touch := TouchArea {
+                                    clicked => {
+                                        root.open = false;
+                                        root.playlist-selected(item.id);
+                                    }
                                 }
                             }
 
-                            Text {
-                                text: item.name;
-                                color: Theme.fg;
-                                font-size: 14px;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                wrap: no-wrap;
-                                overflow: elide;
-                            }
+                            // The button set is its own fixed column, so
+                            // every row lines its buttons up on the same
+                            // right edge.
+                            HorizontalLayout {
+                                horizontal-stretch: 0;
+                                spacing: 4px;
+                                alignment: end;
+                                cross-axis-alignment: center;
 
-                            Text {
-                                text: item.is-active-queue ? "Built in" : "Playlist";
-                                color: Theme.muted;
-                                font-size: 11px;
-                                vertical-alignment: center;
-                            }
-                        }
+                                // More options button (three dots)
+                                option-button := Rectangle {
+                                    width: root.button-size;
+                                    height: root.button-size;
+                                    border-radius: 6px;
+                                    background: option-touch.has-hover ? Theme.elevated : transparent;
 
-                        touch := TouchArea {
-                            clicked => {
-                                root.open = false;
-                                root.playlist-selected(item.id);
+                                    MoreIcon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        ink: option-touch.has-hover ? Theme.fg : Theme.muted;
+                                    }
+
+                                    option-touch := TouchArea {
+                                        clicked => {
+                                            root.options-anchor-x = option-button.absolute-position.x
+                                                - panel.absolute-position.x + option-button.width;
+                                            root.options-anchor-y = option-button.absolute-position.y
+                                                - panel.absolute-position.y + option-button.height + 4px;
+                                            root.menu-playlist-id = item.id;
+                                            root.menu-playlist-name = item.name;
+                                            root.menu-is-active-queue = item.is-active-queue;
+                                            root.menu-video-count = item.video-count;
+                                            root.options-menu-open = true;
+                                        }
+                                    }
+                                }
+
+                                // Delete button; the built-in queue cannot be deleted.
+                                if !item.is-active-queue: delete-button := Rectangle {
+                                    width: root.button-size;
+                                    height: root.button-size;
+                                    border-radius: 6px;
+                                    background: delete-touch.has-hover ? Theme.danger : transparent;
+
+                                    DeleteIcon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        ink: delete-touch.has-hover ? Theme.on-accent : Theme.muted;
+                                    }
+
+                                    delete-touch := TouchArea {
+                                        clicked => {
+                                            root.delete-id = item.id;
+                                            root.delete-name = item.name;
+                                            root.delete-video-count = item.video-count;
+                                            root.delete-confirm-open = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -318,6 +426,134 @@ export component PlaylistDialog inherits Rectangle {
                     }
                 }
             }
+        }
+
+        // The options menu hangs below the three-dot button that opened it.
+        // A click outside the menu only closes the menu.
+        if root.options-menu-open: Rectangle {
+            width: panel.width;
+            height: panel.height;
+            background: transparent;
+
+            TouchArea {
+                clicked => {
+                    root.options-menu-open = false;
+                }
+            }
+
+            Rectangle {
+                x: min(max(8px, root.options-anchor-x - self.width),
+                    panel.width - self.width - 8px);
+                y: min(root.options-anchor-y, panel.height - self.height - 8px);
+                width: options-layout.preferred-width;
+                height: options-layout.preferred-height;
+                background: Theme.panel;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                drop-shadow-blur: 8px;
+                drop-shadow-color: #00000080;
+
+                options-layout := VerticalLayout {
+                    padding: 4px;
+                    spacing: 2px;
+                    alignment: start;
+
+                    // Renaming is only offered for regular playlists; the
+                    // built-in active queue keeps its reserved name.
+                    if !root.menu-is-active-queue: Rectangle {
+                        height: 32px;
+                        border-radius: 4px;
+                        background: rename-touch.has-hover ? Theme.elevated : transparent;
+
+                        HorizontalLayout {
+                            alignment: start;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            cross-axis-alignment: center;
+
+                            Text {
+                                text: "Rename Playlist";
+                                color: Theme.fg;
+                                font-size: 13px;
+                                horizontal-stretch: 1;
+                                horizontal-alignment: left;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        rename-touch := TouchArea {
+                            clicked => {
+                                root.options-menu-open = false;
+                                root.rename-id = root.menu-playlist-id;
+                                root.rename-name = root.menu-playlist-name;
+                                root.rename-open = true;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 32px;
+                        border-radius: 4px;
+                        background: duplicate-touch.has-hover ? Theme.elevated : transparent;
+
+                        HorizontalLayout {
+                            alignment: start;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            cross-axis-alignment: center;
+
+                            Text {
+                                text: "Duplicate Playlist";
+                                color: Theme.fg;
+                                font-size: 13px;
+                                horizontal-stretch: 1;
+                                horizontal-alignment: left;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        duplicate-touch := TouchArea {
+                            clicked => {
+                                root.options-menu-open = false;
+                                root.duplicate-playlist(root.menu-playlist-id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Renaming a playlist cannot be dismissed by clicking outside; only
+    // Cancel or Confirm closes it.
+    if root.rename-open: RenamePlaylistDialog {
+        width: root.width;
+        height: root.height;
+        open <=> root.rename-open;
+        name-text <=> root.rename-name;
+        confirm => {
+            root.rename-open = false;
+            root.rename-playlist(root.rename-id, root.rename-name);
+        }
+        cancelled => {
+            root.rename-open = false;
+        }
+    }
+
+    // Deleting a playlist asks once, saying how many videos go with it.
+    if root.delete-confirm-open: ConfirmDeletePlaylistDialog {
+        width: root.width;
+        height: root.height;
+        open <=> root.delete-confirm-open;
+        playlist-name: root.delete-name;
+        video-count: root.delete-video-count;
+        confirm => {
+            root.delete-confirm-open = false;
+            root.delete-playlist(root.delete-id);
+        }
+        cancelled => {
+            root.delete-confirm-open = false;
         }
     }
 }

@@ -1,0 +1,122 @@
+import { Theme } from "../theme.slint";
+import { FlatButton } from "../widgets.slint";
+
+// Asks for the new name of a playlist.
+//
+// The input starts with the original name so it can be edited rather than
+// retyped. The modal cannot be dismissed by clicking outside; it closes only
+// through Cancel or Confirm.
+export component RenamePlaylistDialog inherits Rectangle {
+    in-out property <bool> open: false;
+    // The name shown in the input bar when the dialog opens.
+    in-out property <string> name-text: "";
+    callback confirm(string);
+    callback cancelled();
+
+    private property <string> error: "";
+
+    function submit() {
+        if root.name-text == "" {
+            root.error = "Enter a playlist name.";
+            return;
+        }
+        if root.name-text.to-lowercase() == "active queue" {
+            root.error = "\"Active Queue\" is reserved for the built-in queue.";
+            return;
+        }
+        root.error = "";
+        root.confirm(root.name-text);
+    }
+
+    background: #000000aa;
+
+    // A full-cover area swallows outside clicks without dismissing, and no
+    // outside-click handler is wired: only Cancel or Confirm closes this.
+    TouchArea { }
+
+    // No outside-click TouchArea: only Cancel or Confirm closes this modal.
+    panel := Rectangle {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: min(root.width - 40px, 420px);
+        height: body.preferred-height;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.panel;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #000000c0;
+
+        TouchArea { }
+
+        body := VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            Text {
+                text: "Rename Playlist To";
+                color: Theme.fg;
+                font-size: 18px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                height: 36px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: input.has-focus ? Theme.accent : Theme.border;
+                background: Theme.elevated;
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+
+                    input := TextInput {
+                        horizontal-stretch: 1;
+                        vertical-stretch: 1;
+                        text <=> root.name-text;
+                        color: Theme.fg;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        accepted => {
+                            root.submit();
+                        }
+                    }
+                }
+            }
+
+            if root.error != "": Text {
+                text: root.error;
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                FlatButton {
+                    width: 90px;
+                    height: 34px;
+                    label: "Cancel";
+                    clicked => {
+                        root.open = false;
+                        root.cancelled();
+                    }
+                }
+
+                FlatButton {
+                    width: 90px;
+                    height: 34px;
+                    label: "Confirm";
+                    primary: true;
+                    clicked => {
+                        root.submit();
+                    }
+                }
+            }
+        }
+    }
+}

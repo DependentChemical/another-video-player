@@ -30,13 +30,15 @@ enum PendingUpdate {
 }
 
 /// What to do with the playlist that a dialog is about to create.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum PlaylistIntent {
     AddEntry(i64),
     MoveEntry(i64),
     AddPending,
     PlayPendingPlaylist,
     AppendPendingPlaylist,
+    /// Create a new playlist and copy the contents of this source playlist.
+    DuplicatePlaylist(String),
 }
 
 /// How often the interface is refreshed.
@@ -363,6 +365,48 @@ impl Shell {
             ui.on_create_playlist_dismissed(move || {
                 *intent.borrow_mut() = None;
                 ui_for_create.close_create_playlist();
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_rename = Rc::clone(&ui);
+            ui.on_playlist_rename(move |id, name| {
+                match app.rename_playlist(id.as_str(), name.as_str()) {
+                    Ok(_) => {
+                        ui_for_rename.show_playlists(&playlist_list(&app));
+                        ui_for_rename.show_queue(
+                            &queue_list(&app),
+                            &queue_title(&app),
+                            &playlist_list(&app),
+                        );
+                    }
+                    Err(error) => ui_for_rename.show_toast(&error),
+                }
+            });
+        }
+        {
+            let ui_for_duplicate = Rc::clone(&ui);
+            let intent = Rc::clone(&playlist_intent);
+            ui.on_playlist_duplicate_requested(move |source_id| {
+                // Duplicating reuses the New Playlist flow: ask for a name,
+                // check for a duplicate name, create, then copy contents.
+                *intent.borrow_mut() = Some(PlaylistIntent::DuplicatePlaylist(source_id));
+                ui_for_duplicate.show_create_playlist();
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_delete = Rc::clone(&ui);
+            ui.on_playlist_delete(move |id| match app.delete_playlist(id.as_str()) {
+                Ok(()) => {
+                    ui_for_delete.show_playlists(&playlist_list(&app));
+                    ui_for_delete.show_queue(
+                        &queue_list(&app),
+                        &queue_title(&app),
+                        &playlist_list(&app),
+                    );
+                }
+                Err(error) => ui_for_delete.show_toast(&error),
             });
         }
         {
@@ -1007,6 +1051,7 @@ fn playlist_list(app: &App) -> Vec<PlaylistListEntry> {
             name: playlist.name,
             active: playlist.active,
             is_active_queue: playlist.is_active_queue,
+            video_count: playlist.video_count,
         })
         .collect()
 }
@@ -1131,6 +1176,16 @@ fn playlist_action(
                     ui.show_queue(&queue_list(app), &queue_title(app), &playlist_list(app));
                 }
                 Err(_) => ui.show_toast("The playlist could not be appended"),
+            }
+        }
+        PlaylistIntent::DuplicatePlaylist(source_id) => {
+            // The new playlist was just created; fill it with a copy of the
+            // source playlist's contents.
+            if app.copy_playlist_entries(&source_id, playlist_id) {
+                ui.show_playlists(&playlist_list(app));
+                ui.show_toast(&format!("Created playlist {target_name}"));
+            } else {
+                ui.show_toast("The playlist could not be duplicated");
             }
         }
     }
