@@ -359,6 +359,86 @@ impl Queue {
             .map_err(Error::from)
     }
 
+    /// Removes one entry from a specific playlist by its database id.
+    pub fn remove_entry_from_playlist(
+        &self,
+        playlist_id: &str,
+        id: i64,
+    ) -> Result<Option<QueueEntry>, Error> {
+        let result = self
+            .db
+            .with_connection(|connection| {
+                let table = table_for_playlist(connection, playlist_id)?;
+                let entry = connection
+                    .query_row(
+                        &format!("SELECT {COLUMNS} FROM {table} WHERE id = ?1"),
+                        params![id],
+                        entry_from_row,
+                    )
+                    .optional()?;
+                if entry.is_some() {
+                    connection
+                        .execute(&format!("DELETE FROM {table} WHERE id = ?1"), params![id])?;
+                    touch_current(connection, &table)?;
+                }
+                Ok((table, entry))
+            })
+            .map_err(Error::from);
+        match result {
+            Ok((table, entry)) => {
+                log_queue_edit(
+                    "remove_entry_from_playlist",
+                    &table,
+                    entry.as_ref(),
+                    &format!("playlist_id={playlist_id} target_id={id}"),
+                );
+                Ok(entry)
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "queue edit failed: op=remove_entry_from_playlist playlist_id={playlist_id} target_id={id} error={error}"
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    /// Reorders a specific playlist to the given id order.
+    pub fn reorder_playlist(&self, playlist_id: &str, ordered_ids: &[i64]) -> Result<(), Error> {
+        let result = self
+            .db
+            .with_connection(|connection| {
+                let table = table_for_playlist(connection, playlist_id)?;
+                for (index, id) in ordered_ids.iter().enumerate() {
+                    connection.execute(
+                        &format!("UPDATE {table} SET position = ?1 WHERE id = ?2"),
+                        params![index as i64, id],
+                    )?;
+                }
+                touch_current(connection, &table)?;
+                Ok(table)
+            })
+            .map_err(Error::from);
+        match result {
+            Ok(table) => {
+                app_logging::notice(format!(
+                    "queue edit: op=reorder_playlist table={table} playlist_id={playlist_id} count={} ordered_ids={:?}",
+                    ordered_ids.len(),
+                    ordered_ids
+                ));
+                Ok(())
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "queue edit failed: op=reorder_playlist playlist_id={playlist_id} count={} ordered_ids={:?} error={error}",
+                    ordered_ids.len(),
+                    ordered_ids
+                ));
+                Err(error)
+            }
+        }
+    }
+
     /// The entry that is playing now, if the active playlist names one.
     pub fn current(&self) -> Result<Option<QueueEntry>, Error> {
         self.db
@@ -680,6 +760,11 @@ impl Queue {
     /// the queue never loses track of what plays. An id that is not in the
     /// queue leaves the mark untouched.
     pub fn set_current(&self, id: i64) -> Result<(), Error> {
+        self.set_current_in_active(id)
+    }
+
+    /// Sets current entry in the active playlist.
+    pub fn set_current_in_active(&self, id: i64) -> Result<(), Error> {
         let result = self
             .db
             .with_connection(|connection| {
@@ -712,6 +797,46 @@ impl Queue {
             Err(error) => {
                 app_logging::error(format!(
                     "queue edit failed: op=set_current target_id={id} error={error}"
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    /// Sets current entry in the given playlist.
+    pub fn set_current_in_playlist(&self, playlist_id: &str, id: i64) -> Result<(), Error> {
+        let result = self
+            .db
+            .with_connection(|connection| {
+                let table = table_for_playlist(connection, playlist_id)?;
+                let entry = entry_by_id(connection, &table, id)?;
+                let changed = if entry.is_some() {
+                    connection.execute(&format!("UPDATE {table} SET current = 0"), [])?;
+                    connection.execute(
+                        &format!("UPDATE {table} SET current = 1 WHERE id = ?1"),
+                        params![id],
+                    )?;
+                    touch_current(connection, &table)?;
+                    true
+                } else {
+                    false
+                };
+                Ok((table, entry, changed))
+            })
+            .map_err(Error::from);
+        match result {
+            Ok((table, entry, changed)) => {
+                log_queue_edit(
+                    "set_current_in_playlist",
+                    &table,
+                    entry.as_ref(),
+                    &format!("playlist_id={playlist_id} target_id={id} changed={changed}"),
+                );
+                Ok(())
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "queue edit failed: op=set_current_in_playlist playlist_id={playlist_id} target_id={id} error={error}"
                 ));
                 Err(error)
             }
@@ -963,6 +1088,53 @@ impl Queue {
         }
     }
 
+    /// Saves or clears the resolver result for an entry in a specific playlist.
+    pub fn set_resolved_source_for_playlist(
+        &self,
+        playlist_id: &str,
+        position: i64,
+        source: Option<&str>,
+        resolved_at: Option<i64>,
+    ) -> Result<(), Error> {
+        let result = self
+            .db
+            .with_connection(|connection| {
+                let table = table_for_playlist(connection, playlist_id)?;
+                let before = entry_at_position(connection, &table, position)?;
+                let changed = connection.execute(
+                    &format!(
+                        "UPDATE {table}
+                     SET resolved_source = ?2, resolved_at = ?3 WHERE position = ?1"
+                    ),
+                    params![position, source, resolved_at],
+                )?;
+                touch_current(connection, &table)?;
+                Ok((table, before, changed))
+            })
+            .map_err(Error::from);
+        match result {
+            Ok((table, before, changed)) => {
+                log_queue_edit(
+                    "set_resolved_source_for_playlist",
+                    &table,
+                    before.as_ref(),
+                    &format!(
+                        "playlist_id={playlist_id} position={position} changed={changed} resolved_at={} has_source={}",
+                        opt_i64(resolved_at),
+                        source.is_some()
+                    ),
+                );
+                Ok(())
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "queue edit failed: op=set_resolved_source_for_playlist playlist_id={playlist_id} position={position} resolved_at={} error={error}",
+                    opt_i64(resolved_at)
+                ));
+                Err(error)
+            }
+        }
+    }
     /// Updates the selected streams for an entry.
     pub fn set_selected_sources(
         &self,
@@ -1011,6 +1183,54 @@ impl Queue {
         }
     }
 
+    /// Updates the selected streams for an entry in a specific playlist.
+    pub fn set_selected_sources_for_playlist(
+        &self,
+        playlist_id: &str,
+        position: i64,
+        video: Option<&str>,
+        audio: Option<&str>,
+        muxed: Option<&str>,
+    ) -> Result<(), Error> {
+        let result = self
+            .db
+            .with_connection(|connection| {
+                let table = table_for_playlist(connection, playlist_id)?;
+                let before = entry_at_position(connection, &table, position)?;
+                let changed = connection.execute(
+                    &format!(
+                        "UPDATE {table}
+                     SET selected_video = ?2, selected_audio = ?3, selected_muxed = ?4 WHERE position = ?1"
+                    ),
+                    params![position, video, audio, muxed],
+                )?;
+                touch_current(connection, &table)?;
+                Ok((table, before, changed))
+            })
+            .map_err(Error::from);
+        match result {
+            Ok((table, before, changed)) => {
+                log_queue_edit(
+                    "set_selected_sources_for_playlist",
+                    &table,
+                    before.as_ref(),
+                    &format!(
+                        "playlist_id={playlist_id} position={position} changed={changed} video={} audio={} muxed={}",
+                        opt_str(video),
+                        opt_str(audio),
+                        opt_str(muxed)
+                    ),
+                );
+                Ok(())
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "queue edit failed: op=set_selected_sources_for_playlist playlist_id={playlist_id} position={position} error={error}"
+                ));
+                Err(error)
+            }
+        }
+    }
     /// How many entries the active playlist holds.
     pub fn count(&self) -> Result<i64, Error> {
         self.db

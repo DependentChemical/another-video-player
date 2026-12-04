@@ -109,7 +109,7 @@ export component MainWindow inherits Window {
     in-out property <bool> sidebar-open: false;
     // The queue and history lists shown from the sidebar.
     in-out property <bool> queue-open: false;
-    // "Queue" or "Queue [name]" for the active playlist.
+    // "Queue" or "Queue [name]" for the shown playlist.
     in property <string> queue-title: "Queue";
     in property <bool> queue-in-playlist: false;
     in property <[QueueItem]> queue-items: [];
@@ -120,6 +120,8 @@ export component MainWindow inherits Window {
     in property <int> queue-scroll-request: 0;
     in-out property <length> queue-drag-pointer-y: 0px;
     in-out property <bool> queue-drag-scroll-tick: false;
+    in property <string> queue-browsed-playlist-id: "";
+    in property <bool> queue-show-play-playlist: false;
     in-out property <bool> history-open: false;
     in property <[HistoryItem]> history-items: [];
     // The playlist list and the name dialog that opens over it.
@@ -179,6 +181,7 @@ export component MainWindow inherits Window {
     callback queue-move-to-playlist(int, string);
     callback queue-add-to-new-playlist(int);
     callback queue-move-to-new-playlist(int);
+    callback queue-play-playlist-requested(string);
     callback pending-add-to-playlist(string);
     callback pending-add-to-new-playlist();
     callback pending-play-playlist-requested();
@@ -426,7 +429,7 @@ export component MainWindow inherits Window {
         pending-dismissed => { root.pending-dismissed(); }
     }
 
-    // Active queue dialog
+    // Queue/playlist dialog
     if root.queue-open: QueueDialog {
         width: parent.width;
         height: parent.height;
@@ -437,6 +440,8 @@ export component MainWindow inherits Window {
         long-press-index: root.queue-long-press-index;
         in-playlist: root.queue-in-playlist;
         playlists: root.playlist-items;
+        browsed-playlist-id: root.queue-browsed-playlist-id;
+        show-play-playlist: root.queue-show-play-playlist;
         queue-content-y <=> root.queue-content-y;
         scroll-request: root.queue-scroll-request;
         drag-pointer-y <=> root.queue-drag-pointer-y;
@@ -453,6 +458,7 @@ export component MainWindow inherits Window {
         move-to-playlist(entry, playlist) => { root.queue-move-to-playlist(entry, playlist); }
         add-to-new-playlist(entry) => { root.queue-add-to-new-playlist(entry); }
         move-to-new-playlist(entry) => { root.queue-move-to-new-playlist(entry); }
+        play-playlist-requested(id) => { root.queue-play-playlist-requested(id); }
         dismissed => { root.queue-open = false; }
     }
 
