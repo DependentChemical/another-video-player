@@ -1644,6 +1644,9 @@ impl App {
     ) {
         app_logging::debug(format!("replacing the active queue with url={url} title=\"{title}\""));
         self.interrupt_playback();
+        // `replace_with` drops the active playlist's old entries; capture
+        // them so their now-orphaned thumbnails can be released afterwards.
+        let replaced = self.queue.entries().unwrap_or_default();
         if let Err(error) =
             self.queue.replace_with(url, title, thumbnail, thumbnail_url, thumbnail_urls, uploader)
         {
@@ -1652,6 +1655,7 @@ impl App {
             ));
         }
         // Drop thumbnails no longer referenced by the queue, plus their files.
+        self.release_entry_thumbnails(&replaced);
         if let Err(error) = self.cache.release_unreferenced_thumbnails() {
             app_logging::warning(format!("the thumbnail cache could not be cleared: {error}"));
         }
@@ -2002,11 +2006,27 @@ impl App {
     }
 
     /// Deletes a user playlist and everything in it.
+    ///
+    /// Thumbnails only the deleted playlist referenced are released; a
+    /// thumbnail still used by any other playlist or the active queue is kept.
     pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), String> {
         app_logging::notice(format!("user deleted playlist id={playlist_id}"));
+        // Collect what the playlist references before its table is dropped.
+        let removed = match self.queue.entries_for_playlist(playlist_id) {
+            Ok(entries) => entries,
+            Err(error) => {
+                app_logging::warning(format!(
+                    "the playlist id={playlist_id} could not be read before deletion: {error}"
+                ));
+                Vec::new()
+            }
+        };
         match self.queue.delete_playlist(playlist_id) {
             Ok(()) => {
-                // Thumbnails the deleted playlist referenced may now be orphaned.
+                // Release every thumbnail the deleted playlist referenced;
+                // anything still referenced elsewhere is left alone.
+                self.release_entry_thumbnails(&removed);
+                // Sweep anything else that became orphaned.
                 if let Err(error) = self.cache.release_unreferenced_thumbnails() {
                     app_logging::warning(format!(
                         "the thumbnail cache could not be cleared: {error}"
@@ -2018,6 +2038,29 @@ impl App {
                 app_logging::error(format!(
                     "the playlist id={playlist_id} could not be deleted: {error}"
                 ));
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// Empties the active playlist.
+    ///
+    /// Thumbnails only referenced by removed entries are released; a
+    /// thumbnail still used elsewhere in the library is kept. History is not
+    /// affected.
+    pub fn clear_active_queue(&self) -> Result<(), String> {
+        match self.queue.clear() {
+            Ok(removed) => {
+                self.release_entry_thumbnails(&removed);
+                if let Err(error) = self.cache.release_unreferenced_thumbnails() {
+                    app_logging::warning(format!(
+                        "the thumbnail cache could not be cleared: {error}"
+                    ));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                app_logging::error(format!("the active playlist could not be cleared: {error}"));
                 Err(error.to_string())
             }
         }
@@ -2624,12 +2667,19 @@ impl App {
         true
     }
 
+    /// Releases every thumbnail id the removed entries may reference.
+    ///
+    /// See [`release_entry_thumbnails`].
+    fn release_entry_thumbnails(&self, removed: &[library::QueueEntry]) {
+        release_entry_thumbnails(&self.cache, removed);
+    }
+
     /// Handles the shared work after an entry left the active playlist.
     fn finish_removal(&self, removed: library::QueueEntry) -> QueueRemoval {
-        // Deleting an entry drops its thumbnail when nothing else references it.
-        if let Some(thumbnail_id) = removed.thumbnail_id()
-            && let Err(error) = self.cache.release_thumbnail(thumbnail_id)
-        {
+        // Deleting an entry drops its thumbnail only when nothing else references it.
+        self.release_entry_thumbnails(std::slice::from_ref(&removed));
+        // Sweep anything else that is no longer referenced.
+        if let Err(error) = self.cache.release_unreferenced_thumbnails() {
             app_logging::warning(format!("the thumbnail cache could not be cleared: {error}"));
         }
 
@@ -3990,6 +4040,40 @@ fn entry_thumbnail_candidates(entry: &library::QueueEntry) -> Vec<String> {
     thumbnail_candidates(entry.thumbnail_url.as_deref(), &entry.thumbnail_urls)
 }
 
+/// Releases every thumbnail id the removed entries may reference.
+///
+/// Releasing is reference-checked: a thumbnail still used by any other
+/// entry in any playlist (or reachable through its deterministic id) is
+/// kept; only orphaned thumbnails lose their `thumbnail_cache` row and
+/// image files. Releasing an id nothing references is a no-op.
+fn release_entry_thumbnails(cache: &ThumbnailCache, removed: &[library::QueueEntry]) {
+    let mut ids: Vec<String> = removed.iter().flat_map(entry_thumbnail_ids).collect();
+    ids.sort();
+    ids.dedup();
+    for id in &ids {
+        if let Err(error) = cache.release_thumbnail(id) {
+            app_logging::warning(format!("the thumbnail cache could not be cleared: {error}"));
+        }
+    }
+}
+
+/// Every thumbnail cache id an entry may point at.
+///
+/// An explicit cache id in the `thumbnail` column comes first; the
+/// deterministic id derived from the video URL is always included because
+/// rendering falls back to it when the column is empty or holds an old-style
+/// path. Releasing an id nothing references is a no-op.
+fn entry_thumbnail_ids(entry: &library::QueueEntry) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(id) = entry.thumbnail_id() {
+        ids.push(id.to_string());
+    }
+    if !entry.url.trim().is_empty() {
+        ids.push(ThumbnailCache::thumbnail_id_for(&entry.url));
+    }
+    ids
+}
+
 fn thumbnail_candidates_for_source(source: &MediaSource) -> Vec<String> {
     thumbnail_candidates(source.thumbnail.as_deref(), &source.thumbnails)
 }
@@ -5146,5 +5230,108 @@ mod tests {
 
         assert!(ytdlp.begin_playback(&epoch_state, 4).is_none());
         assert!(ytdlp.begin_playback(&epoch_state, 5).is_some());
+    }
+
+    fn write_valid_jpeg(path: &std::path::Path) {
+        let image = image::ImageBuffer::from_fn(2, 2, |_, _| image::Rgb([255u8, 0, 0]));
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+            .expect("a valid JPEG encodes");
+        std::fs::write(path, &bytes).unwrap();
+    }
+
+    fn cache_thumbnail(cache: &ThumbnailCache, queue: &Queue, video_url: &str) -> String {
+        let id = ThumbnailCache::thumbnail_id_for(video_url);
+        let directory = cache.directory().to_path_buf();
+        std::fs::create_dir_all(&directory).unwrap();
+        write_valid_jpeg(&directory.join(format!("{id}.jpg")));
+        write_valid_jpeg(&directory.join(format!("{id}.mid.jpg")));
+        write_valid_jpeg(&directory.join(format!("{id}.small.jpg")));
+        queue
+            .database()
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO thumbnail_cache (thumbnail_id, source_url, created_at)
+                     VALUES (?1, ?2, 1)",
+                    [id.as_str(), video_url],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        id
+    }
+
+    fn thumbnail_row_exists(cache: &ThumbnailCache, id: &str) -> bool {
+        cache.small_path(id).is_some()
+    }
+
+    #[test]
+    fn releasing_removed_entries_clears_only_unreferenced_thumbnails() {
+        let temp = tempfile::tempdir().expect("a temp directory can be created");
+        let queue = Queue::in_memory().expect("an in-memory queue opens");
+        let cache = ThumbnailCache::new(queue.database(), temp.path());
+
+        let shared_url = "https://example.com/shared";
+        let orphan_url = "https://example.com/orphan";
+        let shared_id = cache_thumbnail(&cache, &queue, shared_url);
+        let orphan_id = cache_thumbnail(&cache, &queue, orphan_url);
+
+        // Same video in two playlists; one copy is removed.
+        let removed_entry =
+            queue.push(shared_url, "shared", None, None, &[], None).expect("an entry is added");
+        let kept_entry = queue
+            .push(shared_url, "shared again", None, None, &[], None)
+            .expect("an entry is added");
+        queue.push(orphan_url, "orphan", None, None, &[], None).expect("an entry is added");
+        assert!(kept_entry.id != removed_entry.id);
+
+        // The shared video also lives in another playlist.
+        let playlist = queue.create_playlist("other").expect("a playlist is created");
+        queue.push_entry_to_playlist(&playlist.id, &removed_entry).expect("a copy is added");
+
+        // Remove the shared video from the active queue; a copy remains.
+        let removed = queue.remove_entry(removed_entry.id).expect("removal works").expect("entry");
+        release_entry_thumbnails(&cache, std::slice::from_ref(&removed));
+        assert!(thumbnail_row_exists(&cache, &shared_id), "shared thumbnail must survive");
+
+        // Remove the orphaned video; nothing references it anymore.
+        let orphan = queue
+            .entries()
+            .expect("entries read")
+            .into_iter()
+            .find(|entry| entry.url == orphan_url)
+            .expect("orphan entry");
+        let removed = queue.remove_entry(orphan.id).expect("removal works").expect("entry");
+        release_entry_thumbnails(&cache, std::slice::from_ref(&removed));
+        assert!(!thumbnail_row_exists(&cache, &orphan_id), "orphaned thumbnail must be removed");
+
+        // The shared video in the other playlist keeps its thumbnail.
+        assert!(thumbnail_row_exists(&cache, &shared_id));
+    }
+
+    #[test]
+    fn entry_thumbnail_ids_include_explicit_and_computed_ids() {
+        let entry = library::QueueEntry {
+            id: 1,
+            position: 0,
+            url: "https://example.com/v".into(),
+            title: "t".into(),
+            thumbnail: Some("thumb_explicit".into()),
+            thumbnail_url: None,
+            thumbnail_urls: Vec::new(),
+            uploader: None,
+            id_hash: String::new(),
+            current: false,
+            resolved_source: None,
+            resolved_at: None,
+            selected_video: None,
+            selected_audio: None,
+            selected_muxed: None,
+        };
+        let ids = entry_thumbnail_ids(&entry);
+        assert!(ids.contains(&"thumb_explicit".to_string()));
+        assert!(ids.contains(&ThumbnailCache::thumbnail_id_for("https://example.com/v")));
+        assert_eq!(ids.len(), 2);
     }
 }

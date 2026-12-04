@@ -1022,24 +1022,32 @@ impl Queue {
     }
 
     /// Empties the active playlist.
-    pub fn clear(&self) -> Result<(), Error> {
+    ///
+    /// The removed entries are returned so the caller can release any
+    /// thumbnails that no longer have a referrer. Clearing the table only
+    /// removes rows; thumbnail files and their `thumbnail_cache` records are
+    /// reclaimed by the thumbnail cache (for example
+    /// [`crate::ThumbnailCache::release_unreferenced_thumbnails`]).
+    pub fn clear(&self) -> Result<Vec<QueueEntry>, Error> {
         let result = self
             .db
             .with_connection(|connection| {
                 let table = active_table(connection)?;
-                let count: i64 =
-                    connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                        row.get(0)
-                    })?;
+                let mut statement =
+                    connection.prepare(&format!("SELECT {COLUMNS} FROM {table}"))?;
+                let entries =
+                    statement.query_map([], entry_from_row)?.collect::<Result<Vec<_>, _>>()?;
+                drop(statement);
+                let count = entries.len() as i64;
                 connection.execute(&format!("DELETE FROM {table}"), [])?;
                 touch_current(connection, &table)?;
-                Ok((table, count))
+                Ok((table, count, entries))
             })
             .map_err(Error::from);
         match result {
-            Ok((table, count)) => {
+            Ok((table, count, entries)) => {
                 app_logging::notice(format!("queue edit: op=clear table={table} deleted={count}"));
-                Ok(())
+                Ok(entries)
             }
             Err(error) => {
                 app_logging::error(format!("queue edit failed: op=clear error={error}"));
