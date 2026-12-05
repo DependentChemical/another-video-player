@@ -11,6 +11,7 @@
 //! this workspace follows.
 
 pub mod app;
+pub mod fatal;
 pub mod loading;
 pub mod paths;
 pub mod session;

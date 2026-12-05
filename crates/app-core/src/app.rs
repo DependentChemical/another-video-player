@@ -933,7 +933,6 @@ impl App {
                     .find(|e| e.position > current_pos && e.resolved_source.is_none())
                     .or_else(|| entries.iter().find(|e| e.resolved_source.is_none()));
                 let Some(target) = target else {
-                    app_logging::debug("prefetch: no uncached items in playlist");
                     continue;
                 };
                 app_logging::debug(format!(
@@ -993,7 +992,7 @@ impl App {
                                     m.as_deref(),
                                 );
                             }
-                            app_logging::notice(format!(
+                            app_logging::debug(format!(
                                 "prefetch: cached source for pos={} url={}",
                                 target.position, target.url
                             ));
@@ -1818,15 +1817,8 @@ impl App {
                 let candidates = entry_thumbnail_candidates(entry);
                 if !candidates.is_empty() {
                     match cache.remember_thumbnail_urls(&entry.url, &candidates) {
-                        Ok(cache_id) => {
+                        Ok(_cache_id) => {
                             remembered += 1;
-                            app_logging::debug(format!(
-                                "thumbnail maintenance remembered candidates: queue_write=false id={cache_id} url={} candidates={} entry_id={} position={}",
-                                entry.url,
-                                candidates.len(),
-                                entry.id,
-                                entry.position
-                            ));
                         }
                         Err(error) => app_logging::warning(format!(
                             "thumbnail maintenance could not store thumbnail candidates: url={} error={error}",
@@ -1899,7 +1891,7 @@ impl App {
                         continue;
                     }
                     if announced {
-                        app_logging::notice("thumbnail refresh idle: no queue thumbnails pending");
+                        app_logging::debug("thumbnail refresh idle: no queue thumbnails pending");
                         announced = false;
                     }
                     std::thread::sleep(THUMBNAIL_REFRESH_IDLE_DELAY);
@@ -1908,7 +1900,7 @@ impl App {
 
                 if !announced {
                     let count = due.len();
-                    app_logging::notice(format!(
+                    app_logging::debug(format!(
                         "refreshing {count} queue thumbnails in the background: queue_write=false"
                     ));
                     let _ = outbox.lock().map(|sender| {
@@ -1973,7 +1965,6 @@ impl App {
 
     pub fn play_queue_entry(&self, id: i64) -> bool {
         let epoch = self.preempt_ytdlp();
-        app_logging::notice(format!("manual queue action: play entry id={id}"));
         match self.queue.set_current(id) {
             Ok(()) => {
                 if let Ok(Some(entry)) = self.queue.current() {
@@ -2108,7 +2099,6 @@ impl App {
     /// This moves the current mark backward and resolves the entry it lands on.
     pub fn previous(&self) -> bool {
         let epoch = self.preempt_ytdlp();
-        app_logging::notice("manual queue action: previous");
         match self.queue.current() {
             Ok(Some(current)) => match self.queue.previous_before(current.position) {
                 Ok(Some(previous)) => {
@@ -2151,7 +2141,6 @@ impl App {
     /// This moves the current mark forward and resolves the entry it lands on.
     pub fn next(&self) -> bool {
         let epoch = self.preempt_ytdlp();
-        app_logging::notice("manual queue action: next");
         match self.queue.current() {
             Ok(Some(current)) => match self.queue.next_after(current.position) {
                 Ok(Some(next)) => {
@@ -4109,10 +4098,6 @@ fn entries_needing_thumbnails(
                 candidates = cached;
             }
             if candidates.is_empty() {
-                app_logging::debug(format!(
-                    "thumbnail refresh skipping entry with no candidates: queue_write=false entry_id={} position={} url={}",
-                    entry.id, entry.position, entry.url
-                ));
                 return None;
             }
             Some(ThumbnailRefreshItem {
@@ -4221,7 +4206,7 @@ fn scan_playlist_thumbnails(queue: &Queue, cache: &ThumbnailCache) -> usize {
             let _ = cache.remember_thumbnail_urls(&entry.url, &candidates);
             match cache.fetch(&entry.url, &candidates) {
                 Ok((thumb_id, used_url)) => {
-                    app_logging::notice(format!(
+                    app_logging::debug(format!(
                         "thumbnail cache repaired: queue_write=false playlist_id={} entry_id={} position={} url={} thumb_id={} source_url={}",
                         playlist.id, entry.id, entry.position, entry.url, thumb_id, used_url
                     ));
@@ -4303,7 +4288,7 @@ fn refresh_thumbnail_entry(
         match direct_result {
             Ok((thumb_id, used_url)) => {
                 ytdlp.finish_thumbnail(&cancel);
-                app_logging::notice(format!(
+                app_logging::debug(format!(
                     "thumbnail refresh cached: queue_write=false entry_id={} position={} url={} thumb_id={} source_url={}",
                     item.id, item.position, item.url, thumb_id, used_url
                 ));
@@ -4403,7 +4388,7 @@ fn refresh_thumbnail_entry_via_ytdlp(
             let _ = cache.remember_thumbnail_urls(&item.url, candidates);
             match cache.fetch(&item.url, candidates) {
                 Ok((thumb_id, used_url)) => {
-                    app_logging::notice(format!(
+                    app_logging::debug(format!(
                         "thumbnail refresh recovered via yt-dlp: queue_write=false entry_id={} position={} url={} thumb_id={} source_url={}",
                         item.id, item.position, item.url, thumb_id, used_url
                     ));

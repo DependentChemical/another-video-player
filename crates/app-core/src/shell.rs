@@ -58,6 +58,8 @@ impl Shell {
     /// Builds the window and connects it to the application.
     pub fn new(app: Arc<App>, program_dir: PathBuf) -> Result<Shell, Error> {
         let ui = Rc::new(PlayerUi::new().map_err(|error| Error::Ui(error.to_string()))?);
+        // The fatal modal is drawn on this window from now on.
+        crate::fatal::install(ui.window());
         ui.set_app_version(crate::VERSION);
         let icon = image::load_from_memory(include_bytes!("../../../resources/flatline-256.png"))
             .map_err(|error| Error::Ui(format!("the window icon could not be decoded: {error}")))?
@@ -133,6 +135,14 @@ impl Shell {
             let ui_for_error = Rc::clone(&ui);
             ui.on_error_dismissed(move || {
                 ui_for_error.close_url_error();
+            });
+        }
+        // The fatal modal has one button: confirming closes the program.
+        {
+            let app_for_fatal = Arc::clone(&app);
+            ui.on_fatal_confirmed(move || {
+                app_for_fatal.shutdown();
+                std::process::exit(1);
             });
         }
 
@@ -832,9 +842,19 @@ impl Shell {
     }
 
     /// Shows the window and runs until it is closed.
+    ///
+    /// A panic on the event loop thread unwinds the loop. The panic hook has
+    /// already logged the exception, so the loop is started again with the
+    /// fatal modal shown; the user confirms it and the program closes.
     pub fn run(self) {
         self.ui.show();
-        self.ui.run();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ui.run()));
+        if outcome.is_err()
+            && let Some((title, message)) = crate::fatal::take_pending()
+        {
+            self.ui.show_fatal(&title, &message);
+            self.ui.run();
+        }
     }
 
     /// Loads a URL that was given on the command line.
@@ -1624,13 +1644,7 @@ fn drain_engine_events(app: &App, loading: &mut Loading) {
                     }
                 }
             }
-            EngineEvent::Log { level, text } => match level.as_str() {
-                "error" | "fatal" => {
-                    app_logging::warning(format!("libmpv [{level}]: {text}"));
-                }
-                "warn" => app_logging::debug(format!("libmpv [{level}]: {text}")),
-                _ => app_logging::debug(format!("libmpv [{level}]: {text}")),
-            },
+            EngineEvent::Log { .. } => {}
             EngineEvent::Shutdown => {}
         }
     }

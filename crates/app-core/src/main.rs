@@ -7,6 +7,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // A panic must become a logged exception and a modal, never a silent death.
+    app_core::fatal::install_panic_hook();
+
     let mut arguments = std::env::args().skip(1);
     let argument = arguments.next();
 
@@ -19,9 +22,23 @@ fn main() {
         return;
     }
 
-    if let Err(error) = app_core::run(argument.as_deref()) {
-        app_logging::error(format!("the player stopped with an error: {error}"));
-        std::process::exit(1);
+    // The player is hardened against both reported errors and panics: neither
+    // is allowed to take the process down without a logged exception and a
+    // modal the user can confirm.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app_core::run(argument.as_deref())
+    }));
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            app_core::fatal::raise(format!("the player stopped with an error: {error}"));
+            std::process::exit(1);
+        }
+        Err(_) => {
+            // The panic hook already logged the exception and queued the modal.
+            // There is no window left to show it on, so the process leaves.
+            std::process::exit(1);
+        }
     }
 }
 

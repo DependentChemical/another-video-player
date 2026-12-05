@@ -992,6 +992,17 @@ impl PlayerUi {
         self.window.set_error_message("".into());
     }
 
+    /// Shows the fatal exception modal.
+    ///
+    /// This is the last resort the host uses when the player cannot continue.
+    /// The modal carries a single confirm button; confirming closes the
+    /// program.
+    pub fn show_fatal(&self, title: &str, message: &str) {
+        self.window.set_fatal_title(title.into());
+        self.window.set_fatal_message(message.into());
+        self.window.set_fatal_open(true);
+    }
+
     // ------------------------------------------------------------ events --
 
     /// Called when the user asks for the URL to be loaded.
@@ -1153,6 +1164,11 @@ impl PlayerUi {
     /// Called when the URL error modal is dismissed.
     pub fn on_error_dismissed(&self, handler: impl Fn() + 'static) {
         self.window.on_error_dismissed(handler);
+    }
+
+    /// Called when the fatal exception modal is confirmed.
+    pub fn on_fatal_confirmed(&self, handler: impl Fn() + 'static) {
+        self.window.on_fatal_confirmed(handler);
     }
 
     /// Called when the user asks for the active queue.

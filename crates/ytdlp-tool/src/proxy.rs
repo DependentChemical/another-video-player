@@ -186,9 +186,6 @@ impl ProxyPool {
             proxifly.len(),
             proxyscrape.len()
         ));
-        for (index, entry) in state.entries.iter().enumerate() {
-            app_logging::debug(format!("proxy[{index}]={}", entry.url));
-        }
     }
 }
 

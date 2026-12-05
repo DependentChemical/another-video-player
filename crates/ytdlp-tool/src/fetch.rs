@@ -211,7 +211,7 @@ fn run_fetch_once(
     command.arg(url);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(proxy) = proxy {
-        app_logging::notice(format!("yt-dlp using proxy: url={url} proxy={proxy}"));
+        app_logging::debug(format!("yt-dlp using proxy: url={url} proxy={proxy}"));
     }
 
     let mut child = command.spawn().map_err(|error| {

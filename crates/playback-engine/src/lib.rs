@@ -592,13 +592,10 @@ impl Engine {
             rsmpv::Event::LogMessage(message) => {
                 let level = message.level;
                 let text = message.text.trim_end().to_string();
-                match level.as_str() {
-                    "fatal" | "error" => app_logging::warning(format!("libmpv [{level}]: {text}")),
-                    "warn" => app_logging::debug(format!("libmpv [{level}]: {text}")),
-                    "info" | "v" | "debug" | "trace" => {
-                        app_logging::debug(format!("libmpv [{level}]: {text}"))
-                    }
-                    _ => app_logging::debug(format!("libmpv [{level}]: {text}")),
+                // Only a real mpv error is worth a log line. The rest is
+                // per-frame chatter that would drown the flow logs.
+                if level == "fatal" || level == "error" {
+                    app_logging::warning(format!("libmpv [{level}]: {text}"));
                 }
                 EngineEvent::Log { level, text }
             }
