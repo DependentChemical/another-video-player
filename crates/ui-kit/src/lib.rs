@@ -840,24 +840,43 @@ impl PlayerUi {
         self.window.set_pending_open(false);
     }
 
-    /// Shows the active playlist in a list over the video.
+    /// Shows a playlist in a list over the video.
     ///
-    /// `title` is "Queue" for the built-in active queue and "Queue [name]" for
-    /// a user playlist. Only thumbnails that exist on disk are decoded; a
-    /// missing file simply leaves the placeholder in the row.
+    /// When `browsed_playlist_id` is empty, this shows the active playlist.
+    /// When set, the playlist is shown for browsing/editing without making it
+    /// active; playback actions activate it explicitly.
     pub fn show_queue(
         &self,
         entries: &[QueueListEntry],
         title: &str,
         playlists: &[PlaylistListEntry],
     ) {
+        self.show_queue_for_playlist(entries, title, playlists, "", false);
+    }
+
+    /// Shows a playlist dialog, optionally in browse-only mode.
+    pub fn show_queue_for_playlist(
+        &self,
+        entries: &[QueueListEntry],
+        title: &str,
+        playlists: &[PlaylistListEntry],
+        browsed_playlist_id: &str,
+        show_play_playlist: bool,
+    ) {
         self.set_playlists(playlists);
         let already_open = self.window.get_queue_open();
         let title_changed = self.window.get_queue_title() != title;
+        let browse_changed =
+            self.window.get_queue_browsed_playlist_id().as_str() != browsed_playlist_id;
         self.window.set_queue_title(title.into());
-        self.window.set_queue_in_playlist(
-            playlists.iter().any(|playlist| playlist.active && !playlist.is_active_queue),
-        );
+        let in_playlist = if browsed_playlist_id.is_empty() {
+            playlists.iter().any(|playlist| playlist.active && !playlist.is_active_queue)
+        } else {
+            browsed_playlist_id != "active_queue"
+        };
+        self.window.set_queue_in_playlist(in_playlist);
+        self.window.set_queue_browsed_playlist_id(browsed_playlist_id.into());
+        self.window.set_queue_show_play_playlist(show_play_playlist);
         let items: Vec<QueueItem> = entries
             .iter()
             .enumerate()
@@ -882,15 +901,12 @@ impl PlayerUi {
             entries.iter().position(|entry| entry.current).map_or(-1, |index| index as i32);
         self.window.set_queue_current_id(current_id);
         self.window.set_queue_current_index(current_index);
-        // Scroll position is managed by the dialog itself: on open (or when
-        // switching to a different playlist) it centers the current entry
-        // within bounds, while same-list refreshes keep the user's scroll.
         if !already_open {
             self.window.set_queue_long_press_index(-1);
             self.window.set_queue_drag_pointer_y(0.0);
             self.window.set_queue_content_y(0.0);
         }
-        if !already_open || title_changed {
+        if !already_open || title_changed || browse_changed {
             self.window
                 .set_queue_scroll_request(self.window.get_queue_scroll_request().wrapping_add(1));
         }
@@ -974,6 +990,17 @@ impl PlayerUi {
     pub fn close_url_error(&self) {
         self.window.set_error_open(false);
         self.window.set_error_message("".into());
+    }
+
+    /// Shows the fatal exception modal.
+    ///
+    /// This is the last resort the host uses when the player cannot continue.
+    /// The modal carries a single confirm button; confirming closes the
+    /// program.
+    pub fn show_fatal(&self, title: &str, message: &str) {
+        self.window.set_fatal_title(title.into());
+        self.window.set_fatal_message(message.into());
+        self.window.set_fatal_open(true);
     }
 
     // ------------------------------------------------------------ events --
@@ -1137,6 +1164,11 @@ impl PlayerUi {
     /// Called when the URL error modal is dismissed.
     pub fn on_error_dismissed(&self, handler: impl Fn() + 'static) {
         self.window.on_error_dismissed(handler);
+    }
+
+    /// Called when the fatal exception modal is confirmed.
+    pub fn on_fatal_confirmed(&self, handler: impl Fn() + 'static) {
+        self.window.on_fatal_confirmed(handler);
     }
 
     /// Called when the user asks for the active queue.
@@ -1303,11 +1335,17 @@ impl PlayerUi {
         });
     }
 
-    /// Called when the user reorders the active queue by dragging items.
+    /// Called when the user reorders the shown playlist by dragging items.
     ///
     /// The arguments are the source index and the target index of the move.
     pub fn on_queue_move_requested(&self, handler: impl Fn(i32, i32) + 'static) {
         self.window.on_queue_move_requested(handler);
+    }
+
+    /// Called when the user asks to play the browsed playlist from its saved
+    /// current entry.
+    pub fn on_queue_play_playlist(&self, handler: impl Fn(String) + 'static) {
+        self.window.on_queue_play_playlist_requested(move |id| handler(id.to_string()));
     }
 
     /// Called when the user picks a history entry.

@@ -58,6 +58,8 @@ impl Shell {
     /// Builds the window and connects it to the application.
     pub fn new(app: Arc<App>, program_dir: PathBuf) -> Result<Shell, Error> {
         let ui = Rc::new(PlayerUi::new().map_err(|error| Error::Ui(error.to_string()))?);
+        // The fatal modal is drawn on this window from now on.
+        crate::fatal::install(ui.window());
         ui.set_app_version(crate::VERSION);
         let icon = image::load_from_memory(include_bytes!("../../../resources/flatline-256.png"))
             .map_err(|error| Error::Ui(format!("the window icon could not be decoded: {error}")))?
@@ -133,6 +135,14 @@ impl Shell {
             let ui_for_error = Rc::clone(&ui);
             ui.on_error_dismissed(move || {
                 ui_for_error.close_url_error();
+            });
+        }
+        // The fatal modal has one button: confirming closes the program.
+        {
+            let app_for_fatal = Arc::clone(&app);
+            ui.on_fatal_confirmed(move || {
+                app_for_fatal.shutdown();
+                std::process::exit(1);
             });
         }
 
@@ -297,15 +307,14 @@ impl Shell {
                 app.dismiss_pending_playlist();
             });
         }
+        let browsed_playlist: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         {
             let app = Arc::clone(&app);
             let ui_for_queue = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_queue_requested(move || {
-                ui_for_queue.show_queue(
-                    &queue_list(&app),
-                    &queue_title(&app),
-                    &playlist_list(&app),
-                );
+                *browsed.borrow_mut() = None;
+                show_active_queue(&app, &ui_for_queue);
             });
         }
         {
@@ -325,29 +334,13 @@ impl Shell {
                 ui_for_sort.show_playlists(&playlist_list(&app));
             });
         }
-        {
-            let app = Arc::clone(&app);
-            let ui_for_selection = Rc::clone(&ui);
-            let loading = Rc::clone(&loading);
-            ui.on_playlist_selected(move |id| {
-                if app.select_playlist(id.as_str()) {
-                    loading.borrow_mut().resolve_started();
-                }
-                ui_for_selection.show_queue(
-                    &queue_list(&app),
-                    &queue_title(&app),
-                    &playlist_list(&app),
-                );
-            });
-        }
         let playlist_intent: Rc<RefCell<Option<PlaylistIntent>>> = Rc::new(RefCell::new(None));
         {
             let app = Arc::clone(&app);
-            let ui_for_create = Rc::clone(&ui);
-            let loading = Rc::clone(&loading);
-            let intent = Rc::clone(&playlist_intent);
-            ui.on_create_playlist(move |name| {
-                create_playlist(&app, &ui_for_create, &loading, &intent, name.as_str(), false);
+            let ui_for_selection = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
+            ui.on_playlist_selected(move |id| {
+                show_browsed_playlist(&app, &ui_for_selection, &browsed, id.as_str());
             });
         }
         {
@@ -355,8 +348,35 @@ impl Shell {
             let ui_for_create = Rc::clone(&ui);
             let loading = Rc::clone(&loading);
             let intent = Rc::clone(&playlist_intent);
+            let browsed = Rc::clone(&browsed_playlist);
+            ui.on_create_playlist(move |name| {
+                create_playlist(
+                    &app,
+                    &ui_for_create,
+                    &loading,
+                    &intent,
+                    &browsed,
+                    name.as_str(),
+                    false,
+                );
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_create = Rc::clone(&ui);
+            let loading = Rc::clone(&loading);
+            let intent = Rc::clone(&playlist_intent);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_confirm_create_playlist(move |name| {
-                create_playlist(&app, &ui_for_create, &loading, &intent, name.as_str(), true);
+                create_playlist(
+                    &app,
+                    &ui_for_create,
+                    &loading,
+                    &intent,
+                    &browsed,
+                    name.as_str(),
+                    true,
+                );
             });
         }
         {
@@ -370,15 +390,12 @@ impl Shell {
         {
             let app = Arc::clone(&app);
             let ui_for_rename = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_playlist_rename(move |id, name| {
                 match app.rename_playlist(id.as_str(), name.as_str()) {
                     Ok(_) => {
                         ui_for_rename.show_playlists(&playlist_list(&app));
-                        ui_for_rename.show_queue(
-                            &queue_list(&app),
-                            &queue_title(&app),
-                            &playlist_list(&app),
-                        );
+                        refresh_queue_dialog(&app, &ui_for_rename, &browsed);
                     }
                     Err(error) => ui_for_rename.show_toast(&error),
                 }
@@ -397,14 +414,11 @@ impl Shell {
         {
             let app = Arc::clone(&app);
             let ui_for_delete = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_playlist_delete(move |id| match app.delete_playlist(id.as_str()) {
                 Ok(()) => {
                     ui_for_delete.show_playlists(&playlist_list(&app));
-                    ui_for_delete.show_queue(
-                        &queue_list(&app),
-                        &queue_title(&app),
-                        &playlist_list(&app),
-                    );
+                    refresh_queue_dialog(&app, &ui_for_delete, &browsed);
                 }
                 Err(error) => ui_for_delete.show_toast(&error),
             });
@@ -413,6 +427,7 @@ impl Shell {
             let app = Arc::clone(&app);
             let loading = Rc::clone(&loading);
             let ui_for_playlist = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_queue_add_to_playlist(move |entry, playlist_id| {
                 let target = playlist_name(&app, playlist_id.as_str())
                     .unwrap_or_else(|| "the playlist".to_string());
@@ -420,6 +435,7 @@ impl Shell {
                     &app,
                     &ui_for_playlist,
                     &loading,
+                    &browsed,
                     PlaylistIntent::AddEntry(entry as i64),
                     playlist_id.as_str(),
                     &target,
@@ -430,6 +446,7 @@ impl Shell {
             let app = Arc::clone(&app);
             let loading = Rc::clone(&loading);
             let ui_for_playlist = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_queue_move_to_playlist(move |entry, playlist_id| {
                 let target = playlist_name(&app, playlist_id.as_str())
                     .unwrap_or_else(|| "the playlist".to_string());
@@ -437,6 +454,7 @@ impl Shell {
                     &app,
                     &ui_for_playlist,
                     &loading,
+                    &browsed,
                     PlaylistIntent::MoveEntry(entry as i64),
                     playlist_id.as_str(),
                     &target,
@@ -463,6 +481,7 @@ impl Shell {
             let app = Arc::clone(&app);
             let loading = Rc::clone(&loading);
             let ui_for_pending = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_pending_add_to_playlist(move |playlist_id| {
                 let target = playlist_name(&app, playlist_id.as_str())
                     .unwrap_or_else(|| "the playlist".to_string());
@@ -480,6 +499,7 @@ impl Shell {
                         &app,
                         &ui_for_pending,
                         &loading,
+                        &browsed,
                         PlaylistIntent::AddPending,
                         playlist_id.as_str(),
                         &target,
@@ -514,6 +534,7 @@ impl Shell {
         {
             let app = Arc::clone(&app);
             let ui_for_pending = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_pending_append_playlist(move |playlist_id| {
                 let target = playlist_name(&app, playlist_id.as_str())
                     .unwrap_or_else(|| "the playlist".to_string());
@@ -522,11 +543,7 @@ impl Shell {
                         let _ = app.take_pending_playlist();
                         ui_for_pending.hide_pending();
                         ui_for_pending.show_toast(&format!("Appended {count} items to {target}"));
-                        ui_for_pending.show_queue(
-                            &queue_list(&app),
-                            &queue_title(&app),
-                            &playlist_list(&app),
-                        );
+                        refresh_queue_dialog(&app, &ui_for_pending, &browsed);
                     }
                     Err(_) => ui_for_pending.show_toast("The playlist could not be appended"),
                 }
@@ -559,8 +576,17 @@ impl Shell {
         {
             let app = Arc::clone(&app);
             let loading = Rc::clone(&loading);
+            let ui_for_queue = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_queue_item_selected(move |id| {
-                if app.play_queue_entry(id as i64) {
+                let browsed_id = browsed.borrow().clone();
+                if let Some(playlist_id) = browsed_id {
+                    if app.play_playlist_entry(playlist_id.as_str(), id as i64) {
+                        *browsed.borrow_mut() = None;
+                        loading.borrow_mut().resolve_started();
+                        show_active_queue(&app, &ui_for_queue);
+                    }
+                } else if app.play_queue_entry(id as i64) {
                     loading.borrow_mut().resolve_started();
                 }
             });
@@ -578,7 +604,18 @@ impl Shell {
         {
             let app = Arc::clone(&app);
             let loading = Rc::clone(&loading);
+            let ui_for_queue = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_queue_refresh_sources(move |id| {
+                let browsed_id = browsed.borrow().clone();
+                if let Some(playlist_id) = browsed_id {
+                    if app.refresh_playlist_entry_sources(playlist_id.as_str(), id as i64) {
+                        loading.borrow_mut().resolve_started();
+                        *browsed.borrow_mut() = None;
+                        show_active_queue(&app, &ui_for_queue);
+                    }
+                    return;
+                }
                 if app.refresh_queue_entry_sources(id as i64)
                     && app
                         .queue_entries()
@@ -593,7 +630,15 @@ impl Shell {
             let app = Arc::clone(&app);
             let loading = Rc::clone(&loading);
             let ui_for_queue = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_queue_remove_entry(move |id| {
+                let browsed_id = browsed.borrow().clone();
+                if let Some(playlist_id) = browsed_id {
+                    if app.remove_playlist_entry(playlist_id.as_str(), id as i64) {
+                        show_browsed_playlist(&app, &ui_for_queue, &browsed, playlist_id.as_str());
+                    }
+                    return;
+                }
                 let removal = app.remove_queue_entry(id as i64);
                 if !removal.removed {
                     return;
@@ -601,18 +646,20 @@ impl Shell {
                 if removal.advanced {
                     loading.borrow_mut().resolve_started();
                 }
-                ui_for_queue.show_queue(
-                    &queue_list(&app),
-                    &queue_title(&app),
-                    &playlist_list(&app),
-                );
+                show_active_queue(&app, &ui_for_queue);
             });
         }
         {
             let app = Arc::clone(&app);
             let ui_for_queue = Rc::clone(&ui);
+            let browsed = Rc::clone(&browsed_playlist);
             ui.on_queue_move_requested(move |src, tgt| {
-                let mut entries = app.queue_entries();
+                let browsed_id = browsed.borrow().clone();
+                let mut entries = if let Some(playlist_id) = browsed_id.as_deref() {
+                    app.playlist_entries(playlist_id)
+                } else {
+                    app.queue_entries()
+                };
                 if src < 0
                     || tgt < 0
                     || src as usize >= entries.len()
@@ -623,12 +670,32 @@ impl Shell {
                 let entry = entries.remove(src as usize);
                 entries.insert(tgt as usize, entry);
                 let ids: Vec<i64> = entries.into_iter().map(|entry| entry.id).collect();
-                if app.reorder_queue(&ids) {
-                    ui_for_queue.show_queue(
-                        &queue_list(&app),
-                        &queue_title(&app),
-                        &playlist_list(&app),
-                    );
+                let ok = if let Some(playlist_id) = browsed_id.as_deref() {
+                    app.reorder_playlist(playlist_id, &ids)
+                } else {
+                    app.reorder_queue(&ids)
+                };
+                if ok {
+                    if let Some(playlist_id) = browsed_id.as_deref() {
+                        show_browsed_playlist(&app, &ui_for_queue, &browsed, playlist_id);
+                    } else {
+                        show_active_queue(&app, &ui_for_queue);
+                    }
+                }
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_queue = Rc::clone(&ui);
+            let loading = Rc::clone(&loading);
+            let browsed = Rc::clone(&browsed_playlist);
+            ui.on_queue_play_playlist(move |playlist_id| {
+                if app.play_playlist(playlist_id.as_str()) {
+                    *browsed.borrow_mut() = None;
+                    loading.borrow_mut().resolve_started();
+                    show_active_queue(&app, &ui_for_queue);
+                } else {
+                    show_browsed_playlist(&app, &ui_for_queue, &browsed, playlist_id.as_str());
                 }
             });
         }
@@ -775,9 +842,19 @@ impl Shell {
     }
 
     /// Shows the window and runs until it is closed.
+    ///
+    /// A panic on the event loop thread unwinds the loop. The panic hook has
+    /// already logged the exception, so the loop is started again with the
+    /// fatal modal shown; the user confirms it and the program closes.
     pub fn run(self) {
         self.ui.show();
-        self.ui.run();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ui.run()));
+        if outcome.is_err()
+            && let Some((title, message)) = crate::fatal::take_pending()
+        {
+            self.ui.show_fatal(&title, &message);
+            self.ui.run();
+        }
     }
 
     /// Loads a URL that was given on the command line.
@@ -1026,9 +1103,9 @@ fn player_to_slider_volume(volume: f64) -> f64 {
     100.0 * (volume / 100.0).powi(3)
 }
 
-/// Turns the stored queue into the rows the dialog draws.
-fn queue_list(app: &App) -> Vec<QueueListEntry> {
-    app.queue_entries()
+/// Turns stored queue entries into the rows the dialog draws.
+fn queue_entries_to_ui(app: &App, entries: Vec<library::QueueEntry>) -> Vec<QueueListEntry> {
+    entries
         .into_iter()
         .map(|entry| QueueListEntry {
             id: entry.id as i32,
@@ -1040,6 +1117,14 @@ fn queue_list(app: &App) -> Vec<QueueListEntry> {
             url: entry.url,
         })
         .collect()
+}
+
+fn queue_list(app: &App) -> Vec<QueueListEntry> {
+    queue_entries_to_ui(app, app.queue_entries())
+}
+
+fn playlist_queue_list(app: &App, playlist_id: &str) -> Vec<QueueListEntry> {
+    queue_entries_to_ui(app, app.playlist_entries(playlist_id))
 }
 
 /// Turns the stored playlists into the rows the dialog draws.
@@ -1064,6 +1149,48 @@ fn queue_title(app: &App) -> String {
     }
 }
 
+fn playlist_dialog_title(name: &str) -> String {
+    format!("Playlist [{name}]")
+}
+
+fn show_active_queue(app: &App, ui: &PlayerUi) {
+    ui.show_queue(&queue_list(app), &queue_title(app), &playlist_list(app));
+}
+
+fn show_browsed_playlist(
+    app: &App,
+    ui: &PlayerUi,
+    browsed: &Rc<RefCell<Option<String>>>,
+    playlist_id: &str,
+) {
+    let playlists = playlist_list(app);
+    let Some(name) = playlists
+        .iter()
+        .find(|playlist| playlist.id == playlist_id)
+        .map(|playlist| playlist.name.clone())
+    else {
+        *browsed.borrow_mut() = None;
+        show_active_queue(app, ui);
+        return;
+    };
+    *browsed.borrow_mut() = Some(playlist_id.to_string());
+    ui.show_queue_for_playlist(
+        &playlist_queue_list(app, playlist_id),
+        &playlist_dialog_title(&name),
+        &playlists,
+        playlist_id,
+        true,
+    );
+}
+
+fn refresh_queue_dialog(app: &App, ui: &PlayerUi, browsed: &Rc<RefCell<Option<String>>>) {
+    if let Some(playlist_id) = browsed.borrow().clone() {
+        show_browsed_playlist(app, ui, browsed, playlist_id.as_str());
+    } else {
+        show_active_queue(app, ui);
+    }
+}
+
 /// The name of a playlist, for the confirmation toast.
 fn playlist_name(app: &App, playlist_id: &str) -> Option<String> {
     app.playlists()
@@ -1073,15 +1200,12 @@ fn playlist_name(app: &App, playlist_id: &str) -> Option<String> {
 }
 
 /// Creates a playlist, asking about a duplicate name before it is stored.
-///
-/// `confirmed` is set by the duplicate dialog, so the second attempt actually
-/// creates the playlist instead of asking again. When the dialog was opened
-/// from a picker, `intent` says what should happen with the new playlist.
 fn create_playlist(
     app: &App,
     ui: &PlayerUi,
     loading: &Rc<RefCell<Loading>>,
     intent: &Rc<RefCell<Option<PlaylistIntent>>>,
+    browsed: &Rc<RefCell<Option<String>>>,
     name: &str,
     confirmed: bool,
 ) {
@@ -1099,6 +1223,7 @@ fn create_playlist(
                     app,
                     ui,
                     loading,
+                    browsed,
                     action,
                     playlist.id.as_str(),
                     playlist.name.as_str(),
@@ -1113,26 +1238,36 @@ fn create_playlist(
     }
 }
 
-/// Applies an action to a playlist after the target is known.
 fn playlist_action(
     app: &App,
     ui: &PlayerUi,
     loading: &Rc<RefCell<Loading>>,
+    browsed: &Rc<RefCell<Option<String>>>,
     action: PlaylistIntent,
     playlist_id: &str,
     target_name: &str,
 ) {
     match action {
         PlaylistIntent::AddEntry(entry_id) => {
-            if app.add_entry_to_playlist(entry_id, playlist_id) {
+            let added = if let Some(source) = browsed.borrow().clone() {
+                app.add_playlist_entry_to_playlist(&source, entry_id, playlist_id)
+            } else {
+                app.add_entry_to_playlist(entry_id, playlist_id)
+            };
+            if added {
                 ui.show_toast(&format!("Added to {target_name}"));
             } else {
                 ui.show_toast("The video could not be added to the playlist");
             }
-            ui.show_queue(&queue_list(app), &queue_title(app), &playlist_list(app));
+            refresh_queue_dialog(app, ui, browsed);
         }
         PlaylistIntent::MoveEntry(entry_id) => {
-            match app.move_entry_to_playlist(entry_id, playlist_id) {
+            let moved = if let Some(source) = browsed.borrow().clone() {
+                app.move_playlist_entry_to_playlist(&source, entry_id, playlist_id)
+            } else {
+                app.move_entry_to_playlist(entry_id, playlist_id)
+            };
+            match moved {
                 Some(removal) => {
                     if removal.advanced {
                         loading.borrow_mut().resolve_started();
@@ -1141,7 +1276,7 @@ fn playlist_action(
                 }
                 None => ui.show_toast("The video could not be moved to the playlist"),
             }
-            ui.show_queue(&queue_list(app), &queue_title(app), &playlist_list(app));
+            refresh_queue_dialog(app, ui, browsed);
         }
         PlaylistIntent::AddPending => {
             let added = if app.pending_playlist_selected().is_some() {
@@ -1162,7 +1297,8 @@ fn playlist_action(
             if app.play_pending_playlist_into(playlist_id).is_ok() {
                 ui.hide_pending();
                 loading.borrow_mut().resolve_started();
-                ui.show_queue(&queue_list(app), &queue_title(app), &playlist_list(app));
+                *browsed.borrow_mut() = None;
+                show_active_queue(app, ui);
             } else {
                 ui.show_toast("The playlist could not be played");
             }
@@ -1173,14 +1309,12 @@ fn playlist_action(
                     let _ = app.take_pending_playlist();
                     ui.hide_pending();
                     ui.show_toast(&format!("Appended {count} items to {target_name}"));
-                    ui.show_queue(&queue_list(app), &queue_title(app), &playlist_list(app));
+                    refresh_queue_dialog(app, ui, browsed);
                 }
                 Err(_) => ui.show_toast("The playlist could not be appended"),
             }
         }
         PlaylistIntent::DuplicatePlaylist(source_id) => {
-            // The new playlist was just created; fill it with a copy of the
-            // source playlist's contents.
             if app.copy_playlist_entries(&source_id, playlist_id) {
                 ui.show_playlists(&playlist_list(app));
                 ui.show_toast(&format!("Created playlist {target_name}"));
@@ -1510,13 +1644,7 @@ fn drain_engine_events(app: &App, loading: &mut Loading) {
                     }
                 }
             }
-            EngineEvent::Log { level, text } => match level.as_str() {
-                "error" | "fatal" => {
-                    app_logging::warning(format!("libmpv [{level}]: {text}"));
-                }
-                "warn" => app_logging::debug(format!("libmpv [{level}]: {text}")),
-                _ => app_logging::debug(format!("libmpv [{level}]: {text}")),
-            },
+            EngineEvent::Log { .. } => {}
             EngineEvent::Shutdown => {}
         }
     }

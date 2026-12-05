@@ -499,7 +499,6 @@ impl ThumbnailCache {
             .map_err(Error::from)?;
 
         if !referenced {
-            app_logging::debug(format!("thumbnail cache releasing thumbnail: {id}"));
             self.delete_thumbnail(id)?;
         }
         Ok(())
@@ -527,12 +526,9 @@ impl ThumbnailCache {
                         continue;
                     }
                     if now.saturating_sub(created_at) < 300 {
-                        app_logging::debug(format!(
-                            "thumbnail cache keeping unreferenced recent row: {id}"
-                        ));
                         continue;
                     }
-                    app_logging::warning(format!(
+                    app_logging::debug(format!(
                         "thumbnail cache releasing unreferenced thumbnail: {id}"
                     ));
                     let _ = connection.execute(

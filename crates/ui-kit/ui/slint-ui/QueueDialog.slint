@@ -5,7 +5,11 @@ import {
 } from "../widgets.slint";
 import { PlaylistItem, QueueItem } from "types.slint";
 
-// The list of the active playlist, shown from the sidebar.
+// The list of a playlist, shown from the sidebar or the playlist list.
+//
+// When `browsed-playlist-id` is non-empty, the dialog shows that playlist
+// without making it active. Playing an entry activates it; "Play This
+// Playlist" resumes from its saved current entry.
 export component QueueDialog inherits Rectangle {
     in-out property <bool> open: false;
     // "Queue" for the built-in queue, "Queue [name]" for a user playlist.
@@ -17,6 +21,9 @@ export component QueueDialog inherits Rectangle {
     // Whether the list belongs to a user playlist rather than the queue.
     in property <bool> in-playlist: false;
     in property <[PlaylistItem]> playlists: [];
+    // Non-empty when showing a playlist without making it active.
+    in property <string> browsed-playlist-id: "";
+    in property <bool> show-play-playlist: false;
     in-out property <length> queue-content-y: 0px;
     in property <int> scroll-request: 0;
     // The absolute (window) y of the pointer during a drag. Kept by the
@@ -44,6 +51,7 @@ export component QueueDialog inherits Rectangle {
     callback move-to-playlist(int, string);
     callback add-to-new-playlist(int);
     callback move-to-new-playlist(int);
+    callback play-playlist-requested(string);
     callback dismissed();
 
     private property <length> row-spacing: 4px;
@@ -685,6 +693,21 @@ export component QueueDialog inherits Rectangle {
                             root.picker-open = false;
                         }
                     }
+                }
+            }
+        }
+
+        if root.show-play-playlist: HorizontalLayout {
+            padding-top: 4px;
+
+            FlatButton {
+                height: 36px;
+                horizontal-stretch: 1;
+                label: "Play This Playlist";
+                primary: true;
+                clicked => {
+                    root.open = false;
+                    root.play-playlist-requested(root.browsed-playlist-id);
                 }
             }
         }

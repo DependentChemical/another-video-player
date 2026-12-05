@@ -223,6 +223,70 @@ This sequence mirrors the `dev-test` workflow and the release build pipeline.
   — never bare numbers like `10px` or `0px` unless they are zero and
   used inside a layout that manages positioning.
 
+## Hardened error handling
+
+Flatline must never die in silence and must never hang without an explanation.
+Every change that adds a fallible operation, a background task, a lock or a
+call into another crate has to follow these rules. They are not optional and
+they are checked in review.
+
+* **Errors are values, and they travel.** A capability returns `Result` with
+  its own error type and never panics on bad input. The composition root
+  (`app-core`) is the only place that turns those errors into something the
+  user sees. Do not swallow an error with `let _ =` when the operation was
+  supposed to succeed; at minimum log it at `ERROR`.
+* **Fail towards raising an exception.** When a flow cannot continue in any
+  sane way, stop it and raise a fatal exception instead of limping on. In
+  `app-core` call `crate::fatal::raise(...)`; it logs the message with a
+  backtrace and shows the fatal modal. The modal has one confirm button and
+  confirming closes the program. Never invent a new way to show a fatal error.
+* **Panics are exceptions too.** `app_core::fatal::install_panic_hook()` is
+  installed once at startup and routes every panic through the same logged
+  exception and modal. Do not replace the panic hook, and do not add code that
+  depends on the default hook. A panic on the event loop thread is caught by
+  `Shell::run`, which restarts the loop with the fatal modal so the user can
+  confirm.
+* **No unaccounted-for hangs.** A background thread or task must always have a
+  way to finish, fail or be cancelled. A loop that waits on work must also
+  have a stop flag and a bounded idle sleep. A blocking call that can wait
+  forever needs a timeout or a cancel path. If a task ends early because of an
+  error, log it and surface it; do not let it disappear.
+* **Locks and shared state.** Prefer handling a poisoned lock over
+  `expect(...)`. Where an `expect` is kept, the invariant that guarantees it
+  is not poisoned must be documented on the line above. A poisoned lock that
+  does panic becomes a fatal exception through the hook, which is the intended
+  last resort, not the plan.
+* **Never `unwrap()` outside tests**, except where the invariant is documented
+  right above the line. This is the same rule as the code style section; it is
+  repeated here because it is the first line of defence against a crash.
+* **Report, then continue or stop.** A recoverable problem (a failed thumbnail,
+  a retryable resolve) is logged at `WARNING` and shown to the user without
+  stopping the program. An unrecoverable problem is logged at `ERROR` with a
+  backtrace and raised as fatal. Decide which one a failure is before writing
+  the `match`.
+* **Deterministic outputs.** The same input must produce the same log lines and
+  the same user-visible result. Do not log values that change on every tick
+  (positions, timers, counters) as part of a flow; log the event, not the
+  state.
+
+### Logging discipline
+
+The log is a narrative of what the program did, not a trace of every step.
+
+* Keep `DEBUG` for the start of a flow, its major intermediate steps and its
+  completion or error: *opening a URL*, *resolving the playlist*, *checking the
+  sources*, *starting playback*, *playback ended*. One line per event.
+* Do **not** log per-item work inside a loop (each thumbnail, each queue row,
+  each proxy), per-poll status, per-frame player state or anything that repeats
+  on a timer. Those lines drown the narrative and are almost always the
+  diagnosis leftovers the issue no longer needs.
+* Do not log the same event in two layers. If `playback-engine` already logs an
+  mpv error, `app-core` must not log it again while draining events.
+* `NOTICE` is for user-visible milestones (startup, a playlist was created, an
+  update is available). `WARNING` is for something recoverable. `ERROR` is for
+  a failure the user may not recover from. A line that fires on every cycle of
+  a background loop is almost never `NOTICE`.
+
 ## Testing instructions
 
 - Unit tests: `cargo test --workspace`. They live next to the code they

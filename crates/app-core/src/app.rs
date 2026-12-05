@@ -933,7 +933,6 @@ impl App {
                     .find(|e| e.position > current_pos && e.resolved_source.is_none())
                     .or_else(|| entries.iter().find(|e| e.resolved_source.is_none()));
                 let Some(target) = target else {
-                    app_logging::debug("prefetch: no uncached items in playlist");
                     continue;
                 };
                 app_logging::debug(format!(
@@ -993,7 +992,7 @@ impl App {
                                     m.as_deref(),
                                 );
                             }
-                            app_logging::notice(format!(
+                            app_logging::debug(format!(
                                 "prefetch: cached source for pos={} url={}",
                                 target.position, target.url
                             ));
@@ -1632,6 +1631,410 @@ impl App {
         }
     }
 
+    pub fn add_pending_to_playlist(&self, playlist_id: &str) -> bool {
+        let mut slot = self.pending.lock().expect("the pending media is not poisoned");
+        let Some(pending) = slot.as_ref() else {
+            return false;
+        };
+        let entry = library::QueueEntry {
+            id: 0,
+            position: 0,
+            url: pending.url.clone(),
+            title: pending.title.clone(),
+            thumbnail: pending.thumbnail_id.clone(),
+            thumbnail_url: pending.source.thumbnail.clone(),
+            thumbnail_urls: thumbnail_candidates_for_source(&pending.source),
+            uploader: pending.source.uploader.clone(),
+            id_hash: String::new(),
+            current: false,
+            resolved_source: serde_json::to_string(&pending.source).ok(),
+            resolved_at: Some(pending.resolved_at),
+            selected_video: None,
+            selected_audio: None,
+            selected_muxed: None,
+        };
+        match self.queue.push_entry_to_playlist(playlist_id, &entry) {
+            Ok(_) => {
+                app_logging::notice(format!(
+                    "user added the pending video to playlist: url={} title=\"{}\" playlist_id={playlist_id}",
+                    pending.url, pending.title
+                ));
+                slot.take();
+                true
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "the pending video could not be added to the playlist: url={} playlist_id={playlist_id} error={error}",
+                    pending.url
+                ));
+                false
+            }
+        }
+    }
+
+    pub fn play_pending_playlist_into(&self, playlist_id: &str) -> Result<(), String> {
+        let mut slot = self.pending_playlist.lock().expect("the pending playlist is not poisoned");
+        let Some(pending) = slot.as_ref() else {
+            return Err("no pending playlist".to_string());
+        };
+        let selected = pending.selected_url.clone();
+        let entries = pending.entries.clone();
+        slot.take();
+        drop(slot);
+        self.populate_playlist_entries(playlist_id, &entries, &selected)?;
+        let _ = self.select_playlist(playlist_id);
+        self.play_url_in_active_playlist(&selected);
+        Ok(())
+    }
+
+    pub fn append_pending_playlist_to(&self, playlist_id: &str) -> Result<usize, String> {
+        let slot = self.pending_playlist.lock().expect("the pending playlist is not poisoned");
+        let Some(pending) = slot.as_ref() else {
+            return Err("no pending playlist".to_string());
+        };
+        let mut count = 0usize;
+        for entry in &pending.entries {
+            let row = library::QueueEntry {
+                id: 0,
+                position: 0,
+                url: entry.url.clone(),
+                title: entry.title.clone(),
+                thumbnail: None,
+                thumbnail_url: entry.thumbnail_url.clone(),
+                thumbnail_urls: entry.thumbnail_urls.clone(),
+                uploader: entry.uploader.clone(),
+                id_hash: String::new(),
+                current: false,
+                resolved_source: None,
+                resolved_at: None,
+                selected_video: None,
+                selected_audio: None,
+                selected_muxed: None,
+            };
+            self.queue
+                .push_entry_to_playlist(playlist_id, &row)
+                .map_err(|error| error.to_string())?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    pub fn take_pending_playlist(&self) -> Option<PendingPlaylist> {
+        self.pending_playlist.lock().expect("the pending playlist is not poisoned").take()
+    }
+
+    fn populate_playlist_entries(
+        &self,
+        playlist_id: &str,
+        entries: &[PendingPlaylistEntry],
+        selected_url: &str,
+    ) -> Result<(), String> {
+        let has_selected = entries.iter().any(|entry| entry.url == selected_url);
+        for (index, entry) in entries.iter().enumerate() {
+            let current = if has_selected { entry.url == selected_url } else { index == 0 };
+            let row = library::QueueEntry {
+                id: 0,
+                position: 0,
+                url: entry.url.clone(),
+                title: entry.title.clone(),
+                thumbnail: None,
+                thumbnail_url: entry.thumbnail_url.clone(),
+                thumbnail_urls: entry.thumbnail_urls.clone(),
+                uploader: entry.uploader.clone(),
+                id_hash: String::new(),
+                current,
+                resolved_source: None,
+                resolved_at: None,
+                selected_video: None,
+                selected_audio: None,
+                selected_muxed: None,
+            };
+            self.queue
+                .push_entry_to_playlist(playlist_id, &row)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn play_url_in_active_playlist(&self, url: &str) {
+        if let Ok(entries) = self.queue.entries()
+            && let Some(entry) = entries.into_iter().find(|entry| entry.url == url)
+        {
+            let _ = self.play_queue_entry(entry.id);
+            return;
+        }
+        self.submit_url(url.to_string());
+    }
+
+    pub fn queue_thumbnail(&self, thumbnail: Option<&str>, url: &str) -> Option<PathBuf> {
+        let id = thumbnail
+            .filter(|value| library::ThumbnailCache::is_thumbnail_id(value))
+            .map(str::to_string)
+            .or_else(|| {
+                (!url.trim().is_empty()).then(|| library::ThumbnailCache::thumbnail_id_for(url))
+            });
+        id.as_deref().and_then(|id| self.cache.small_path(id))
+    }
+
+    pub fn maintain_thumbnails(&self) {
+        let cache = self.cache.clone();
+        let queue = self.queue.clone();
+        let runtime = self.runtime.handle().clone();
+
+        runtime.spawn_blocking(move || {
+            app_logging::notice(
+                "thumbnail maintenance started: action=cache-only mode=background queue_write=false",
+            );
+            if let Err(error) = cache.prune_orphans() {
+                app_logging::warning(format!("thumbnail cache orphan prune failed: {error}"));
+            }
+
+            let entries = match queue.entries() {
+                Ok(entries) => entries,
+                Err(error) => {
+                    app_logging::error(format!(
+                        "thumbnail maintenance could not read the active queue: {error}"
+                    ));
+                    return;
+                }
+            };
+
+            let mut repaired = 0usize;
+            let mut remembered = 0usize;
+            for entry in &entries {
+                let id = entry
+                    .thumbnail_id()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| ThumbnailCache::thumbnail_id_for(&entry.url));
+                match cache.repair_row(&id) {
+                    Ok(true) => repaired += 1,
+                    Ok(false) => {}
+                    Err(error) => app_logging::warning(format!(
+                        "thumbnail maintenance could not repair cache row: id={id} url={} error={error}",
+                        entry.url
+                    )),
+                }
+                let candidates = entry_thumbnail_candidates(entry);
+                if !candidates.is_empty() {
+                    match cache.remember_thumbnail_urls(&entry.url, &candidates) {
+                        Ok(_cache_id) => {
+                            remembered += 1;
+                        }
+                        Err(error) => app_logging::warning(format!(
+                            "thumbnail maintenance could not store thumbnail candidates: url={} error={error}",
+                            entry.url
+                        )),
+                    }
+                }
+            }
+
+            if let Err(error) = cache.release_unreferenced_thumbnails() {
+                app_logging::warning(format!(
+                    "thumbnail maintenance could not release unreferenced thumbnails: {error}"
+                ));
+            }
+            app_logging::notice(format!(
+                "thumbnail maintenance finished: queue_write=false entries={} repaired_rows={} remembered_candidate_sets={}",
+                entries.len(),
+                repaired,
+                remembered
+            ));
+        });
+    }
+
+    pub fn refresh_queue_thumbnails(&self) {
+        let cache = self.cache.clone();
+        let queue = self.queue.clone();
+        let outbox = Arc::clone(&self.outbox);
+        let resolver = Arc::clone(&self.resolver);
+        let session = self.session.clone();
+        let ytdlp_epoch = Arc::clone(&self.ytdlp_epoch);
+        let ytdlp = Arc::clone(&self.ytdlp);
+        let handle = self.runtime.handle().clone();
+        let task_handle = handle.clone();
+
+        handle.spawn_blocking(move || {
+            let mut announced = false;
+            let mut active_playlist_id = queue.active_playlist_id().ok().flatten();
+            loop {
+                let current_playlist = queue.active_playlist_id().ok().flatten();
+                if current_playlist != active_playlist_id {
+                    active_playlist_id = current_playlist;
+                    announced = false;
+                }
+                let entries = match queue.entries() {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        app_logging::error(format!(
+                            "thumbnail refresh could not read the active queue: {error}"
+                        ));
+                        std::thread::sleep(THUMBNAIL_REFRESH_DELAY);
+                        continue;
+                    }
+                };
+
+                for entry in &entries {
+                    let candidates = entry_thumbnail_candidates(entry);
+                    if !candidates.is_empty() {
+                        let _ = cache.remember_thumbnail_urls(&entry.url, &candidates);
+                    }
+                }
+
+                let due = entries_needing_thumbnails(&entries, &cache);
+                if due.is_empty() {
+                    let repaired = scan_playlist_thumbnails(&queue, &cache);
+                    if repaired > 0 {
+                        app_logging::debug(format!(
+                            "thumbnail refresh repaired playlist cache files: count={repaired} queue_write=false"
+                        ));
+                        announced = false;
+                        continue;
+                    }
+                    if announced {
+                        app_logging::debug("thumbnail refresh idle: no queue thumbnails pending");
+                        announced = false;
+                    }
+                    std::thread::sleep(THUMBNAIL_REFRESH_IDLE_DELAY);
+                    continue;
+                }
+
+                if !announced {
+                    let count = due.len();
+                    app_logging::debug(format!(
+                        "refreshing {count} queue thumbnails in the background: queue_write=false"
+                    ));
+                    let _ = outbox.lock().map(|sender| {
+                        sender.send(Box::new(Message::ThumbnailRefreshStarted { count }))
+                    });
+                    announced = true;
+                }
+
+                let mut progressed = false;
+                for item in due {
+                    let pass_epoch = ytdlp_epoch.load(Ordering::SeqCst);
+                    let outcome = refresh_thumbnail_entry(
+                        &cache,
+                        &queue,
+                        &resolver,
+                        &session,
+                        &ytdlp_epoch,
+                        pass_epoch,
+                        &ytdlp,
+                        &task_handle,
+                        &outbox,
+                        &item,
+                    );
+                    match outcome {
+                        ThumbnailRefreshOutcome::Completed => {
+                            progressed = true;
+                            std::thread::sleep(THUMBNAIL_REFRESH_DELAY);
+                        }
+                        ThumbnailRefreshOutcome::Preempted => {
+                            app_logging::debug(
+                                "thumbnail refresh yielded to higher-priority yt-dlp work; retrying in 5s",
+                            );
+                            std::thread::sleep(THUMBNAIL_REFRESH_DELAY);
+                            break;
+                        }
+                        ThumbnailRefreshOutcome::RetryLater(error) => {
+                            app_logging::warning(format!(
+                                "thumbnail refresh failed; retrying in 5s: queue_write=false id={} url={} position={} error={error}",
+                                item.id, item.url, item.position
+                            ));
+                            std::thread::sleep(THUMBNAIL_REFRESH_DELAY);
+                        }
+                    }
+                }
+
+                if !progressed {
+                    std::thread::sleep(THUMBNAIL_REFRESH_DELAY);
+                }
+            }
+        });
+    }
+
+    pub fn history_entries(&self) -> Vec<library::HistoryEntry> {
+        match self.queue.history_all() {
+            Ok(entries) => entries,
+            Err(error) => {
+                app_logging::error(format!("the history could not be read: {error}"));
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn play_queue_entry(&self, id: i64) -> bool {
+        let epoch = self.preempt_ytdlp();
+        match self.queue.set_current(id) {
+            Ok(()) => {
+                if let Ok(Some(entry)) = self.queue.current() {
+                    app_logging::notice(format!(
+                        "manual playback of a queue entry: url={} title=\"{}\" reason=manual",
+                        entry.url, entry.title
+                    ));
+                }
+                self.interrupt_playback();
+                self.consume_current_with_epoch(epoch, PlaybackReason::Manual);
+                true
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "the active queue entry id={id} could not be made current: {error}"
+                ));
+                false
+            }
+        }
+    }
+
+    fn interrupt_playback(&self) {
+        app_logging::debug("interrupting the current playback and clearing transient state");
+        let _ = self.engine.stop();
+        self.clear_retry();
+        self.auto_force_ipv4.store(false, Ordering::SeqCst);
+        *self.pending.lock().expect("the pending media is not poisoned") = None;
+        let mut state = self.state.lock().expect("the state is not poisoned");
+        state.pending_restore = PendingRestore::default();
+        state.resolving_url = None;
+        state.current_id_hash = None;
+        state.current_url = None;
+        state.current_title = None;
+        state.current_thumbnail_url = None;
+        state.current_uploader = None;
+        state.last_history_save = None;
+        state.sponsorblock_segments.clear();
+        state.sponsorblock_suppressed = None;
+    }
+
+    pub fn shutdown(&self) {
+        app_logging::notice("shutting down Flatline");
+        self.prefetch_stop.store(true, Ordering::SeqCst);
+        self.interrupt_playback();
+        self.ytdlp.cancel_all();
+        app_logging::notice("Flatline shutdown complete");
+    }
+
+    pub fn remove_queue_entry(&self, id: i64) -> QueueRemoval {
+        match self.queue.remove_entry(id) {
+            Ok(Some(entry)) => {
+                app_logging::notice(format!(
+                    "user removed a queue entry: entry_id={id} url={} title=\"{}\" was_current={}",
+                    entry.url, entry.title, entry.current
+                ));
+                self.finish_removal(entry)
+            }
+            Ok(None) => {
+                app_logging::warning(format!("the queue entry to remove was not found: id={id}"));
+                QueueRemoval::default()
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "the active queue entry id={id} could not be removed: {error}"
+                ));
+                QueueRemoval::default()
+            }
+        }
+    }
+
     /// Puts a freshly resolved media in the active queue before it is loaded.
     pub fn prepare_current(
         &self,
@@ -1696,7 +2099,6 @@ impl App {
     /// This moves the current mark backward and resolves the entry it lands on.
     pub fn previous(&self) -> bool {
         let epoch = self.preempt_ytdlp();
-        app_logging::notice("manual queue action: previous");
         match self.queue.current() {
             Ok(Some(current)) => match self.queue.previous_before(current.position) {
                 Ok(Some(previous)) => {
@@ -1739,7 +2141,6 @@ impl App {
     /// This moves the current mark forward and resolves the entry it lands on.
     pub fn next(&self) -> bool {
         let epoch = self.preempt_ytdlp();
-        app_logging::notice("manual queue action: next");
         match self.queue.current() {
             Ok(Some(current)) => match self.queue.next_after(current.position) {
                 Ok(Some(next)) => {
@@ -1815,6 +2216,82 @@ impl App {
         }
     }
 
+    /// Returns every entry of a playlist, in play order.
+    pub fn playlist_entries(&self, playlist_id: &str) -> Vec<library::QueueEntry> {
+        match self.queue.entries_for_playlist(playlist_id) {
+            Ok(entries) => entries,
+            Err(error) => {
+                app_logging::error(format!(
+                    "the playlist entries could not be read: id={playlist_id} error={error}"
+                ));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Plays a playlist from its saved current entry, making it active.
+    pub fn play_playlist(&self, playlist_id: &str) -> bool {
+        self.select_playlist(playlist_id)
+    }
+
+    /// Plays one entry from a browsed playlist, making that playlist active.
+    pub fn play_playlist_entry(&self, playlist_id: &str, id: i64) -> bool {
+        let epoch = self.preempt_ytdlp();
+        if let Err(error) = self.queue.set_current_in_playlist(playlist_id, id) {
+            app_logging::error(format!(
+                "the playlist entry could not be made current: playlist_id={playlist_id} entry_id={id} error={error}"
+            ));
+            return false;
+        }
+        if let Err(error) = self.queue.select_playlist(playlist_id) {
+            app_logging::error(format!(
+                "the playlist could not be selected: id={playlist_id} error={error}"
+            ));
+            return false;
+        }
+        self.interrupt_playback();
+        self.consume_current_with_epoch(epoch, PlaybackReason::Manual);
+        self.refresh_queue_thumbnails();
+        true
+    }
+
+    /// Removes an entry from a specific playlist.
+    pub fn remove_playlist_entry(&self, playlist_id: &str, id: i64) -> bool {
+        let Some(active) = self.active_playlist() else { return false };
+        if active.id == playlist_id {
+            return self.remove_queue_entry(id).removed;
+        }
+        match self.queue.remove_entry_from_playlist(playlist_id, id) {
+            Ok(Some(_)) => {
+                self.refresh_queue_thumbnails();
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                app_logging::error(format!(
+                    "the playlist entry could not be removed: playlist_id={playlist_id} entry_id={id} error={error}"
+                ));
+                false
+            }
+        }
+    }
+
+    /// Reorders a specific playlist.
+    pub fn reorder_playlist(&self, playlist_id: &str, ordered_ids: &[i64]) -> bool {
+        let Some(active) = self.active_playlist() else { return false };
+        if active.id == playlist_id {
+            return self.reorder_queue(ordered_ids);
+        }
+        match self.queue.reorder_playlist(playlist_id, ordered_ids) {
+            Ok(()) => true,
+            Err(error) => {
+                app_logging::error(format!(
+                    "the playlist could not be reordered: playlist_id={playlist_id} error={error}"
+                ));
+                false
+            }
+        }
+    }
     /// Every playlist, in the order the user asked for.
     pub fn playlists(&self) -> Vec<library::PlaylistInfo> {
         let order = self.playlist_order();
@@ -2086,26 +2563,36 @@ impl App {
         }
     }
 
-    /// Copies an entry of the active playlist into `playlist_id`.
-    ///
-    /// The copy keeps the URL, the details and the cached thumbnail, so adding
-    /// an item to another playlist never resolves it again.
+    /// Adds an entry from the active playlist to another playlist.
     pub fn add_entry_to_playlist(&self, entry_id: i64, playlist_id: &str) -> bool {
-        let entry = match self.queue.entries() {
-            Ok(entries) => entries.into_iter().find(|entry| entry.id == entry_id),
+        let Some(active) = self.active_playlist() else { return false };
+        self.add_playlist_entry_to_playlist(&active.id, entry_id, playlist_id)
+    }
+
+    /// Adds an entry from a specific playlist to another playlist.
+    pub fn add_playlist_entry_to_playlist(
+        &self,
+        source_playlist_id: &str,
+        entry_id: i64,
+        playlist_id: &str,
+    ) -> bool {
+        let entries = match self.queue.entries_for_playlist(source_playlist_id) {
+            Ok(entries) => entries,
             Err(error) => {
-                app_logging::error(format!("the active queue could not be read: {error}"));
-                None
+                app_logging::error(format!(
+                    "the playlist could not be read: id={source_playlist_id} error={error}"
+                ));
+                return false;
             }
         };
-        let Some(entry) = entry else {
+        let Some(entry) = entries.into_iter().find(|entry| entry.id == entry_id) else {
             app_logging::warning(format!(
-                "the queue entry to copy was not found: entry_id={entry_id} playlist_id={playlist_id}"
+                "the playlist entry to copy was not found: source_playlist_id={source_playlist_id} entry_id={entry_id} playlist_id={playlist_id}"
             ));
             return false;
         };
         app_logging::notice(format!(
-            "user added a video to playlist: url={} title=\"{}\" playlist_id={playlist_id} action=copy",
+            "user added a video to playlist: url={} title=\"{}\" source_playlist_id={source_playlist_id} playlist_id={playlist_id} action=copy",
             entry.url, entry.title
         ));
         match self.queue.push_entry_to_playlist(playlist_id, &entry) {
@@ -2119,505 +2606,63 @@ impl App {
             }
         }
     }
-
-    /// Adds the pending media to `playlist_id` and forgets it.
-    pub fn add_pending_to_playlist(&self, playlist_id: &str) -> bool {
-        let mut slot = self.pending.lock().expect("the pending media is not poisoned");
-        let Some(pending) = slot.as_ref() else {
-            return false;
-        };
-        let entry = library::QueueEntry {
-            id: 0,
-            position: 0,
-            url: pending.url.clone(),
-            title: pending.title.clone(),
-            thumbnail: pending.thumbnail_id.clone(),
-            thumbnail_url: pending.source.thumbnail.clone(),
-            thumbnail_urls: thumbnail_candidates_for_source(&pending.source),
-            uploader: pending.source.uploader.clone(),
-            id_hash: String::new(),
-            current: false,
-            resolved_source: serde_json::to_string(&pending.source).ok(),
-            resolved_at: Some(pending.resolved_at),
-            selected_video: None,
-            selected_audio: None,
-            selected_muxed: None,
-        };
-        match self.queue.push_entry_to_playlist(playlist_id, &entry) {
-            Ok(_) => {
-                app_logging::notice(format!(
-                    "user added the pending video to playlist: url={} title=\"{}\" playlist_id={playlist_id}",
-                    pending.url, pending.title
-                ));
-                slot.take();
-                true
-            }
-            Err(error) => {
-                app_logging::error(format!(
-                    "the pending video could not be added to the playlist: url={} playlist_id={playlist_id} error={error}",
-                    pending.url
-                ));
-                false
-            }
-        }
+    /// Moves an entry from the active playlist into `playlist_id`.
+    pub fn move_entry_to_playlist(&self, entry_id: i64, playlist_id: &str) -> Option<QueueRemoval> {
+        let active = self.active_playlist()?;
+        self.move_playlist_entry_to_playlist(&active.id, entry_id, playlist_id)
     }
 
-    /// Plays a pending playlist by creating a new playlist and making it active.
-    pub fn play_pending_playlist_as_new(&self, name: Option<&str>) -> Result<(), String> {
-        let mut slot = self.pending_playlist.lock().expect("the pending playlist is not poisoned");
-        let Some(pending) = slot.as_ref() else {
-            return Err("no pending playlist".to_string());
-        };
-        let playlist_name = name
-            .filter(|name| !name.trim().is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| pending.title.clone());
-        let info = self.create_playlist(&playlist_name)?;
-        let selected = pending.selected_url.clone();
-        let entries = pending.entries.clone();
-        slot.take();
-        drop(slot);
-        self.populate_playlist_entries(&info.id, &entries, &selected)?;
-        let _ = self.select_playlist(&info.id);
-        self.play_url_in_active_playlist(&selected);
-        Ok(())
-    }
-
-    /// Plays a pending playlist into an already created playlist.
-    pub fn play_pending_playlist_into(&self, playlist_id: &str) -> Result<(), String> {
-        let mut slot = self.pending_playlist.lock().expect("the pending playlist is not poisoned");
-        let Some(pending) = slot.as_ref() else {
-            return Err("no pending playlist".to_string());
-        };
-        let selected = pending.selected_url.clone();
-        let entries = pending.entries.clone();
-        slot.take();
-        drop(slot);
-        self.populate_playlist_entries(playlist_id, &entries, &selected)?;
-        let _ = self.select_playlist(playlist_id);
-        self.play_url_in_active_playlist(&selected);
-        Ok(())
-    }
-
-    fn populate_playlist_entries(
+    /// Moves an entry from a specific playlist into another playlist.
+    pub fn move_playlist_entry_to_playlist(
         &self,
+        source_playlist_id: &str,
+        entry_id: i64,
         playlist_id: &str,
-        entries: &[PendingPlaylistEntry],
-        selected_url: &str,
-    ) -> Result<(), String> {
-        let has_selected = entries.iter().any(|entry| entry.url == selected_url);
-        for (index, entry) in entries.iter().enumerate() {
-            let current = if has_selected { entry.url == selected_url } else { index == 0 };
-            let row = library::QueueEntry {
-                id: 0,
-                position: 0,
-                url: entry.url.clone(),
-                title: entry.title.clone(),
-                thumbnail: None,
-                thumbnail_url: entry.thumbnail_url.clone(),
-                thumbnail_urls: entry.thumbnail_urls.clone(),
-                uploader: entry.uploader.clone(),
-                id_hash: String::new(),
-                current,
-                resolved_source: None,
-                resolved_at: None,
-                selected_video: None,
-                selected_audio: None,
-                selected_muxed: None,
-            };
-            self.queue
-                .push_entry_to_playlist(playlist_id, &row)
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    }
-
-    /// Appends a pending playlist to an existing playlist. Does not change active playlist.
-    pub fn append_pending_playlist_to(&self, playlist_id: &str) -> Result<usize, String> {
-        let slot = self.pending_playlist.lock().expect("the pending playlist is not poisoned");
-        let Some(pending) = slot.as_ref() else {
-            return Err("no pending playlist".to_string());
-        };
-        let mut count = 0usize;
-        for entry in &pending.entries {
-            let row = library::QueueEntry {
-                id: 0,
-                position: 0,
-                url: entry.url.clone(),
-                title: entry.title.clone(),
-                thumbnail: None,
-                thumbnail_url: entry.thumbnail_url.clone(),
-                thumbnail_urls: entry.thumbnail_urls.clone(),
-                uploader: entry.uploader.clone(),
-                id_hash: String::new(),
-                current: false,
-                resolved_source: None,
-                resolved_at: None,
-                selected_video: None,
-                selected_audio: None,
-                selected_muxed: None,
-            };
-            self.queue
-                .push_entry_to_playlist(playlist_id, &row)
-                .map_err(|error| error.to_string())?;
-            count += 1;
-        }
-        Ok(count)
-    }
-
-    /// Clears pending playlist after successful append.
-    pub fn take_pending_playlist(&self) -> Option<PendingPlaylist> {
-        self.pending_playlist.lock().expect("the pending playlist is not poisoned").take()
-    }
-
-    /// Plays a URL from the active playlist if present, else submits it.
-    fn play_url_in_active_playlist(&self, url: &str) {
-        if let Ok(entries) = self.queue.entries()
-            && let Some(entry) = entries.into_iter().find(|entry| entry.url == url)
-        {
-            let _ = self.play_queue_entry(entry.id);
-            return;
-        }
-        self.submit_url(url.to_string());
-    }
-
-    /// Returns the small thumbnail of a cached thumbnail for the queue list.
-    ///
-    /// Only a thumbnail that is already on disk is returned; the image work
-    /// happens when the thumbnail is fetched, never on the event loop. When a
-    /// queue row has no thumbnail ref yet, the deterministic cache id derived
-    /// from the entry URL is used as a read-only fallback.
-    pub fn queue_thumbnail(&self, thumbnail: Option<&str>, url: &str) -> Option<PathBuf> {
-        let id = thumbnail
-            .filter(|value| library::ThumbnailCache::is_thumbnail_id(value))
-            .map(str::to_string)
-            .or_else(|| {
-                (!url.trim().is_empty()).then(|| library::ThumbnailCache::thumbnail_id_for(url))
-            });
-        id.as_deref().and_then(|id| self.cache.small_path(id))
-    }
-
-    /// Maintains thumbnail cache files without mutating queue rows.
-    ///
-    /// The background worker may read queue entries to discover referenced
-    /// thumbnail IDs and candidate URLs, but it must never edit queue content.
-    /// Queue rows hold deterministic thumbnail references derived from the
-    /// video URL; thumbnail files and thumbnail URL metadata live in the cache.
-    pub fn maintain_thumbnails(&self) {
-        let cache = self.cache.clone();
-        let queue = self.queue.clone();
-        let runtime = self.runtime.handle().clone();
-
-        runtime.spawn_blocking(move || {
-            app_logging::notice(
-                "thumbnail maintenance started: action=cache-only mode=background queue_write=false",
-            );
-            if let Err(error) = cache.prune_orphans() {
-                app_logging::warning(format!("thumbnail cache orphan prune failed: {error}"));
-            }
-
-            let entries = match queue.entries() {
-                Ok(entries) => entries,
+    ) -> Option<QueueRemoval> {
+        let active = self.active_playlist()?;
+        if source_playlist_id == active.id {
+            return match self.queue.move_entry_to_playlist(entry_id, playlist_id) {
+                Ok(Some(entry)) => {
+                    app_logging::notice(format!(
+                        "user moved a video to another playlist: entry_id={entry_id} url={} title=\"{}\" playlist_id={playlist_id} was_current={}",
+                        entry.url, entry.title, entry.current
+                    ));
+                    Some(self.finish_removal(entry))
+                }
+                Ok(None) => None,
                 Err(error) => {
                     app_logging::error(format!(
-                        "thumbnail maintenance could not read the active queue: {error}"
+                        "the playlist entry could not be moved: entry_id={entry_id} playlist_id={playlist_id} error={error}"
                     ));
-                    return;
+                    None
                 }
             };
+        }
 
-            let mut repaired = 0usize;
-            let mut remembered = 0usize;
-            for entry in &entries {
-                let id = entry
-                    .thumbnail_id()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| ThumbnailCache::thumbnail_id_for(&entry.url));
-                match cache.repair_row(&id) {
-                    Ok(true) => repaired += 1,
-                    Ok(false) => {}
-                    Err(error) => app_logging::warning(format!(
-                        "thumbnail maintenance could not repair cache row: id={id} url={} error={error}",
-                        entry.url
-                    )),
-                }
-                let candidates = entry_thumbnail_candidates(entry);
-                if !candidates.is_empty() {
-                    match cache.remember_thumbnail_urls(&entry.url, &candidates) {
-                        Ok(cache_id) => {
-                            remembered += 1;
-                            app_logging::debug(format!(
-                                "thumbnail maintenance remembered candidates: queue_write=false id={cache_id} url={} candidates={} entry_id={} position={}",
-                                entry.url,
-                                candidates.len(),
-                                entry.id,
-                                entry.position
-                            ));
-                        }
-                        Err(error) => app_logging::warning(format!(
-                            "thumbnail maintenance could not store thumbnail candidates: url={} error={error}",
-                            entry.url
-                        )),
-                    }
-                }
-            }
-
-            if let Err(error) = cache.release_unreferenced_thumbnails() {
-                app_logging::warning(format!(
-                    "thumbnail maintenance could not release unreferenced thumbnails: {error}"
-                ));
-            }
-            app_logging::notice(format!(
-                "thumbnail maintenance finished: queue_write=false entries={} repaired_rows={} remembered_candidate_sets={}",
-                entries.len(),
-                repaired,
-                remembered
-            ));
-        });
-    }
-
-    /// Refreshes thumbnail cache files in the background without mutating queue rows.
-    ///
-    /// The worker reads queue/playlist entries and writes only thumbnail cache
-    /// files/metadata. Queue entries are never removed, reordered, or edited by
-    /// this process.
-    pub fn refresh_queue_thumbnails(&self) {
-        let cache = self.cache.clone();
-        let queue = self.queue.clone();
-        let outbox = Arc::clone(&self.outbox);
-        let resolver = Arc::clone(&self.resolver);
-        let session = self.session.clone();
-        let ytdlp_epoch = Arc::clone(&self.ytdlp_epoch);
-        let ytdlp = Arc::clone(&self.ytdlp);
-        let handle = self.runtime.handle().clone();
-        let task_handle = handle.clone();
-
-        handle.spawn_blocking(move || {
-            let mut announced = false;
-            let mut active_playlist_id = queue.active_playlist_id().ok().flatten();
-            loop {
-                let current_playlist = queue.active_playlist_id().ok().flatten();
-                if current_playlist != active_playlist_id {
-                    active_playlist_id = current_playlist;
-                    announced = false;
-                }
-                let entries = match queue.entries() {
-                    Ok(entries) => entries,
-                    Err(error) => {
-                        app_logging::error(format!(
-                            "thumbnail refresh could not read the active queue: {error}"
-                        ));
-                        std::thread::sleep(THUMBNAIL_REFRESH_DELAY);
-                        continue;
-                    }
-                };
-
-                for entry in &entries {
-                    let candidates = entry_thumbnail_candidates(entry);
-                    if !candidates.is_empty() {
-                        let _ = cache.remember_thumbnail_urls(&entry.url, &candidates);
-                    }
-                }
-
-                let due = entries_needing_thumbnails(&entries, &cache);
-                if due.is_empty() {
-                    let repaired = scan_playlist_thumbnails(&queue, &cache);
-                    if repaired > 0 {
-                        app_logging::debug(format!(
-                            "thumbnail refresh repaired playlist cache files: count={repaired} queue_write=false"
-                        ));
-                        announced = false;
-                        continue;
-                    }
-                    if announced {
-                        app_logging::notice("thumbnail refresh idle: no queue thumbnails pending");
-                        announced = false;
-                    }
-                    std::thread::sleep(THUMBNAIL_REFRESH_IDLE_DELAY);
-                    continue;
-                }
-
-                if !announced {
-                    let count = due.len();
-                    app_logging::notice(format!(
-                        "refreshing {count} queue thumbnails in the background: queue_write=false"
-                    ));
-                    let _ = outbox.lock().map(|sender| {
-                        sender.send(Box::new(Message::ThumbnailRefreshStarted { count }))
-                    });
-                    announced = true;
-                }
-
-                let mut progressed = false;
-                for item in due {
-                    let pass_epoch = ytdlp_epoch.load(Ordering::SeqCst);
-                    let outcome = refresh_thumbnail_entry(
-                        &cache,
-                        &queue,
-                        &resolver,
-                        &session,
-                        &ytdlp_epoch,
-                        pass_epoch,
-                        &ytdlp,
-                        &task_handle,
-                        &outbox,
-                        &item,
-                    );
-                    match outcome {
-                        ThumbnailRefreshOutcome::Completed => {
-                            progressed = true;
-                            std::thread::sleep(THUMBNAIL_REFRESH_DELAY);
-                        }
-                        ThumbnailRefreshOutcome::Preempted => {
-                            app_logging::debug(
-                                "thumbnail refresh yielded to higher-priority yt-dlp work; retrying in 5s",
-                            );
-                            std::thread::sleep(THUMBNAIL_REFRESH_DELAY);
-                            break;
-                        }
-                        ThumbnailRefreshOutcome::RetryLater(error) => {
-                            app_logging::warning(format!(
-                                "thumbnail refresh failed; retrying in 5s: queue_write=false id={} url={} position={} error={error}",
-                                item.id, item.url, item.position
-                            ));
-                            std::thread::sleep(THUMBNAIL_REFRESH_DELAY);
-                        }
-                    }
-                }
-
-                if !progressed {
-                    std::thread::sleep(THUMBNAIL_REFRESH_DELAY);
-                }
-            }
-        });
-    }
-
-    /// Returns every history entry, most recently played first.
-    pub fn history_entries(&self) -> Vec<library::HistoryEntry> {
-        match self.queue.history_all() {
+        let entries = match self.queue.entries_for_playlist(source_playlist_id) {
             Ok(entries) => entries,
             Err(error) => {
-                app_logging::error(format!("the history could not be read: {error}"));
-                Vec::new()
+                app_logging::error(format!(
+                    "the playlist could not be read: id={source_playlist_id} error={error}"
+                ));
+                return None;
             }
+        };
+        let entry = entries.into_iter().find(|entry| entry.id == entry_id)?;
+        if self.queue.push_entry_to_playlist(playlist_id, &entry).is_err() {
+            return None;
         }
-    }
-
-    /// Starts the entry with `id` and marks it as the current one.
-    ///
-    /// Any playback, resolve, or retry tied to the previously active media is
-    /// abandoned first so the selected entry plays immediately and a stale end
-    /// of the previous media cannot advance the queue past it.
-    pub fn play_queue_entry(&self, id: i64) -> bool {
-        let epoch = self.preempt_ytdlp();
-        app_logging::notice(format!("manual queue action: play entry id={id}"));
-        match self.queue.set_current(id) {
-            Ok(()) => {
-                if let Ok(Some(entry)) = self.queue.current() {
-                    app_logging::notice(format!(
-                        "manual playback of a queue entry: url={} title=\"{}\" reason=manual",
-                        entry.url, entry.title
-                    ));
-                }
-                self.interrupt_playback();
-                self.consume_current_with_epoch(epoch, PlaybackReason::Manual);
-                true
-            }
+        match self.queue.remove_entry_from_playlist(source_playlist_id, entry_id) {
+            Ok(Some(_removed)) => Some(QueueRemoval { removed: true, advanced: false }),
+            Ok(None) => None,
             Err(error) => {
                 app_logging::error(format!(
-                    "the active queue entry id={id} could not be made current: {error}"
-                ));
-                false
-            }
-        }
-    }
-
-    /// Stops the current playback and clears transient state tied to it.
-    fn interrupt_playback(&self) {
-        app_logging::debug("interrupting the current playback and clearing transient state");
-        let _ = self.engine.stop();
-        self.clear_retry();
-        self.auto_force_ipv4.store(false, Ordering::SeqCst);
-        *self.pending.lock().expect("the pending media is not poisoned") = None;
-        let mut state = self.state.lock().expect("the state is not poisoned");
-        state.pending_restore = PendingRestore::default();
-        state.resolving_url = None;
-        state.current_id_hash = None;
-        state.current_url = None;
-        state.current_title = None;
-        state.current_thumbnail_url = None;
-        state.current_uploader = None;
-        state.last_history_save = None;
-        state.sponsorblock_segments.clear();
-        state.sponsorblock_suppressed = None;
-    }
-
-    /// Performs a clean shutdown: stops playback and kills child processes.
-    /// The tokio runtime is shut down when the App is dropped.
-    pub fn shutdown(&self) {
-        app_logging::notice("shutting down Flatline");
-        self.prefetch_stop.store(true, Ordering::SeqCst);
-        self.interrupt_playback();
-        self.ytdlp.cancel_all();
-        app_logging::notice("Flatline shutdown complete");
-    }
-
-    /// Removes an entry from the active queue.
-    ///
-    /// The entry is identified by its stable database id, so exactly one row
-    /// is removed. When the removed entry was the one playing, playback moves
-    /// to the entry that follows it; when no entry follows it, the player is
-    /// stopped.
-    pub fn remove_queue_entry(&self, id: i64) -> QueueRemoval {
-        match self.queue.remove_entry(id) {
-            Ok(Some(entry)) => {
-                app_logging::notice(format!(
-                    "user removed a queue entry: entry_id={id} url={} title=\"{}\" was_current={}",
-                    entry.url, entry.title, entry.current
-                ));
-                self.finish_removal(entry)
-            }
-            Ok(None) => {
-                app_logging::warning(format!("the queue entry to remove was not found: id={id}"));
-                QueueRemoval::default()
-            }
-            Err(error) => {
-                app_logging::error(format!(
-                    "the active queue entry id={id} could not be removed: {error}"
-                ));
-                QueueRemoval::default()
-            }
-        }
-    }
-
-    /// Moves an entry from the active playlist into `playlist_id`.
-    ///
-    /// Returns the removal details so the caller can start whatever follows
-    /// when the moved entry was the one playing.
-    pub fn move_entry_to_playlist(&self, entry_id: i64, playlist_id: &str) -> Option<QueueRemoval> {
-        match self.queue.move_entry_to_playlist(entry_id, playlist_id) {
-            Ok(Some(entry)) => {
-                app_logging::notice(format!(
-                    "user moved a video to another playlist: entry_id={entry_id} url={} title=\"{}\" playlist_id={playlist_id} was_current={}",
-                    entry.url, entry.title, entry.current
-                ));
-                Some(self.finish_removal(entry))
-            }
-            Ok(None) => {
-                app_logging::warning(format!(
-                    "the queue entry to move was not found: entry_id={entry_id} playlist_id={playlist_id}"
-                ));
-                None
-            }
-            Err(error) => {
-                app_logging::error(format!(
-                    "the playlist entry could not be moved: entry_id={entry_id} playlist_id={playlist_id} error={error}"
+                    "the playlist entry could not be removed after move: source_playlist_id={source_playlist_id} entry_id={entry_id} error={error}"
                 ));
                 None
             }
         }
     }
-
     /// Forces a fresh resolve for a queue entry's sources.
     ///
     /// Cached resolver output and selected streams are cleared so the next
@@ -2667,6 +2712,39 @@ impl App {
         true
     }
 
+    /// Forces a fresh resolve for a browsed playlist entry.
+    ///
+    /// If the entry belongs to the active playlist and is current, it is
+    /// refreshed in place. Otherwise its cached sources are cleared and the
+    /// entry is played, which makes that playlist active.
+    pub fn refresh_playlist_entry_sources(&self, playlist_id: &str, id: i64) -> bool {
+        let Some(active) = self.active_playlist() else { return false };
+        if active.id == playlist_id {
+            return self.refresh_queue_entry_sources(id);
+        }
+        let entry = match self.queue.entries_for_playlist(playlist_id) {
+            Ok(entries) => entries.into_iter().find(|entry| entry.id == id),
+            Err(error) => {
+                app_logging::error(format!(
+                    "the playlist could not be read: id={playlist_id} error={error}"
+                ));
+                return false;
+            }
+        };
+        let Some(entry) = entry else { return false };
+        let title = entry.title.clone();
+        self.toast(format!("Refreshing Sources for video: {title}"));
+        let _ =
+            self.queue.set_resolved_source_for_playlist(playlist_id, entry.position, None, None);
+        let _ = self.queue.set_selected_sources_for_playlist(
+            playlist_id,
+            entry.position,
+            None,
+            None,
+            None,
+        );
+        self.play_playlist_entry(playlist_id, id)
+    }
     /// Releases every thumbnail id the removed entries may reference.
     ///
     /// See [`release_entry_thumbnails`].
@@ -4020,10 +4098,6 @@ fn entries_needing_thumbnails(
                 candidates = cached;
             }
             if candidates.is_empty() {
-                app_logging::debug(format!(
-                    "thumbnail refresh skipping entry with no candidates: queue_write=false entry_id={} position={} url={}",
-                    entry.id, entry.position, entry.url
-                ));
                 return None;
             }
             Some(ThumbnailRefreshItem {
@@ -4132,7 +4206,7 @@ fn scan_playlist_thumbnails(queue: &Queue, cache: &ThumbnailCache) -> usize {
             let _ = cache.remember_thumbnail_urls(&entry.url, &candidates);
             match cache.fetch(&entry.url, &candidates) {
                 Ok((thumb_id, used_url)) => {
-                    app_logging::notice(format!(
+                    app_logging::debug(format!(
                         "thumbnail cache repaired: queue_write=false playlist_id={} entry_id={} position={} url={} thumb_id={} source_url={}",
                         playlist.id, entry.id, entry.position, entry.url, thumb_id, used_url
                     ));
@@ -4214,7 +4288,7 @@ fn refresh_thumbnail_entry(
         match direct_result {
             Ok((thumb_id, used_url)) => {
                 ytdlp.finish_thumbnail(&cancel);
-                app_logging::notice(format!(
+                app_logging::debug(format!(
                     "thumbnail refresh cached: queue_write=false entry_id={} position={} url={} thumb_id={} source_url={}",
                     item.id, item.position, item.url, thumb_id, used_url
                 ));
@@ -4314,7 +4388,7 @@ fn refresh_thumbnail_entry_via_ytdlp(
             let _ = cache.remember_thumbnail_urls(&item.url, candidates);
             match cache.fetch(&item.url, candidates) {
                 Ok((thumb_id, used_url)) => {
-                    app_logging::notice(format!(
+                    app_logging::debug(format!(
                         "thumbnail refresh recovered via yt-dlp: queue_write=false entry_id={} position={} url={} thumb_id={} source_url={}",
                         item.id, item.position, item.url, thumb_id, used_url
                     ));

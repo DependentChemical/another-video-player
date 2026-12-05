@@ -105,11 +105,16 @@ export component MainWindow inherits Window {
     in-out property <bool> error-open: false;
     in property <string> error-title: "URL could not be processed";
     in property <string> error-message: "";
+    // The fatal exception modal. It has no dismiss other than its confirm
+    // button, which closes the program.
+    in-out property <bool> fatal-open: false;
+    in property <string> fatal-title: "Flatline ran into a problem";
+    in property <string> fatal-message: "";
     // The drawer that opens under the top bar when the mascot is clicked.
     in-out property <bool> sidebar-open: false;
     // The queue and history lists shown from the sidebar.
     in-out property <bool> queue-open: false;
-    // "Queue" or "Queue [name]" for the active playlist.
+    // "Queue" or "Queue [name]" for the shown playlist.
     in property <string> queue-title: "Queue";
     in property <bool> queue-in-playlist: false;
     in property <[QueueItem]> queue-items: [];
@@ -120,6 +125,8 @@ export component MainWindow inherits Window {
     in property <int> queue-scroll-request: 0;
     in-out property <length> queue-drag-pointer-y: 0px;
     in-out property <bool> queue-drag-scroll-tick: false;
+    in property <string> queue-browsed-playlist-id: "";
+    in property <bool> queue-show-play-playlist: false;
     in-out property <bool> history-open: false;
     in property <[HistoryItem]> history-items: [];
     // The playlist list and the name dialog that opens over it.
@@ -157,6 +164,7 @@ export component MainWindow inherits Window {
     callback update-accepted();
     callback update-dismissed();
     callback error-dismissed();
+    callback fatal-confirmed();
     callback queue-requested();
     callback playlists-requested();
     callback playlist-selected(string);
@@ -179,6 +187,7 @@ export component MainWindow inherits Window {
     callback queue-move-to-playlist(int, string);
     callback queue-add-to-new-playlist(int);
     callback queue-move-to-new-playlist(int);
+    callback queue-play-playlist-requested(string);
     callback pending-add-to-playlist(string);
     callback pending-add-to-new-playlist();
     callback pending-play-playlist-requested();
@@ -426,7 +435,7 @@ export component MainWindow inherits Window {
         pending-dismissed => { root.pending-dismissed(); }
     }
 
-    // Active queue dialog
+    // Queue/playlist dialog
     if root.queue-open: QueueDialog {
         width: parent.width;
         height: parent.height;
@@ -437,6 +446,8 @@ export component MainWindow inherits Window {
         long-press-index: root.queue-long-press-index;
         in-playlist: root.queue-in-playlist;
         playlists: root.playlist-items;
+        browsed-playlist-id: root.queue-browsed-playlist-id;
+        show-play-playlist: root.queue-show-play-playlist;
         queue-content-y <=> root.queue-content-y;
         scroll-request: root.queue-scroll-request;
         drag-pointer-y <=> root.queue-drag-pointer-y;
@@ -453,6 +464,7 @@ export component MainWindow inherits Window {
         move-to-playlist(entry, playlist) => { root.queue-move-to-playlist(entry, playlist); }
         add-to-new-playlist(entry) => { root.queue-add-to-new-playlist(entry); }
         move-to-new-playlist(entry) => { root.queue-move-to-new-playlist(entry); }
+        play-playlist-requested(id) => { root.queue-play-playlist-requested(id); }
         dismissed => { root.queue-open = false; }
     }
 
@@ -700,6 +712,69 @@ export component MainWindow inherits Window {
                             clicked => {
                                 root.error-open = false;
                                 root.error-dismissed();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The fatal exception modal. It cannot be dismissed by clicking outside;
+    // its only button confirms and closes the program.
+    if root.fatal-open: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #000000cc;
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(560px, parent.width - 40px);
+            height: min(340px, parent.height - 40px);
+            background: Theme.panel;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.danger;
+            VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+                Text {
+                    text: root.fatal-title;
+                    color: Theme.fg;
+                    font-size: 20px;
+                    wrap: word-wrap;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 4px;
+                        padding-right: 10px;
+                        Text {
+                            text: root.fatal-message;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Rectangle {
+                        width: 120px;
+                        height: 34px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.danger;
+                        background: fatal-close.pressed ? Theme.danger : (fatal-close.has-hover ? Theme.danger : Theme.panel);
+                        Text {
+                            text: "Close";
+                            color: Theme.fg;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        fatal-close := TouchArea {
+                            clicked => {
+                                root.fatal-open = false;
+                                root.fatal-confirmed();
                             }
                         }
                     }
