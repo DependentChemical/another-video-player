@@ -40,12 +40,14 @@ Work on `dev` by default. Keep `main` for changes that have been tested and
 solidified; do not develop directly on `main`.
 
 To release, first confirm the working tree is clean and `dev` is the current
-branch. Compare `dev` with `main` from their merge base and collect the commit
-subjects since the previous merge. Use those subjects to prepare a concise,
-grouped changelog; do not infer additional changes from diffs or other notes.
-Check that `app-core`'s `version` in `crates/app-core/Cargo.toml` on `dev` is
-higher than the version on `main`, and that the corresponding `v<version>` tag
-has not already been released.
+branch. **The changelog must contain ONLY commits that are on `dev` but not on
+`main` (i.e., since the last `dev`→`main` merge).** Compare `dev` with `main`
+from their merge base and collect the commit subjects since the previous merge.
+Use those subjects to prepare a concise, grouped changelog; do not infer
+additional changes from diffs or other notes. Do not include older changes that
+were already released. Check that `app-core`'s `version` in
+`crates/app-core/Cargo.toml` on `dev` is higher than the version on `main`, and
+that the corresponding `v<version>` tag has not already been released.
 
 Update this file on `dev` if the release procedure changes, then create a
 `--no-ff` merge commit on `main` whose message contains the prepared
