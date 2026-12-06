@@ -1,4 +1,4 @@
-[workspace]
+﻿[workspace]
 resolver = "3"
 members = [
     "crates/app-core",
@@ -20,6 +20,7 @@ members = [
     "crates/update-patcher",
     "crates/sources/source-youtube",
     "crates/sources/source-twitch",
+  "crates/sources/source-eporner",
     "xtask",
 ]
 # `cargo run` / `cargo build` at the workspace root operate on the primary crate.
@@ -47,6 +48,7 @@ video-surface = { path = "crates/video-surface" }
 web-session = { path = "crates/web-session" }
 source-youtube = { path = "crates/sources/source-youtube" }
 source-twitch = { path = "crates/sources/source-twitch" }
+source-eporner = { path = "crates/sources/source-eporner" }
 ytdlp-tool = { path = "crates/ytdlp-tool" }
 updater = { path = "crates/updater" }
 
@@ -80,5 +82,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
 
 

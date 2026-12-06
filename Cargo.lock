@@ -263,7 +263,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-core"
-version = "0.4.102"
+version = "0.4.104"
 dependencies = [
  "app-logging",
  "image",
@@ -273,6 +273,7 @@ dependencies = [
  "serde_json",
  "settings",
  "slint",
+ "source-eporner",
  "source-twitch",
  "source-youtube",
  "storyboard",
@@ -4413,7 +4414,7 @@ checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
 
 [[package]]
 name = "media-model"
-version = "0.4.82"
+version = "0.4.83"
 dependencies = [
  "md5",
  "serde",
@@ -7064,6 +7065,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "source-eporner"
+version = "0.4.81"
+dependencies = [
+ "media-model",
+ "url",
+ "web-session",
+]
+
+[[package]]
 name = "source-twitch"
 version = "0.4.80"
 dependencies = [
@@ -8224,7 +8234,7 @@ dependencies = [
 
 [[package]]
 name = "ui-kit"
-version = "0.4.91"
+version = "0.4.92"
 dependencies = [
  "arboard",
  "slint",
@@ -8725,7 +8735,7 @@ dependencies = [
 
 [[package]]
 name = "web-session"
-version = "0.4.80"
+version = "0.4.81"
 dependencies = [
  "media-model",
  "url",
@@ -8733,9 +8743,10 @@ dependencies = [
 
 [[package]]
 name = "web-session-view"
-version = "0.4.80"
+version = "0.4.81"
 dependencies = [
  "media-model",
+ "source-eporner",
  "source-twitch",
  "source-youtube",
  "tauri",
@@ -9709,7 +9720,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.4.82"
+version = "0.4.83"
 dependencies = [
  "serde",
  "serde_json",

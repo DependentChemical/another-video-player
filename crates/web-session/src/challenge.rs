@@ -1,4 +1,4 @@
-﻿//! Recognising the answers that mean "sign in first".
+//! Recognising the answers that mean "sign in first".
 //!
 //! Challenge detection is generic with per-source phrase extensions provided
 //! by the active registry. When no registry is installed, built-in defaults
@@ -33,7 +33,7 @@ pub fn is_auth_challenge(message: &str) -> bool {
     false
 }
 
-/// Whether a resolver error is worth a sign-in attempt for this service.
+/// Whether a resolver error is worth a session refresh for this service.
 pub fn challenge_service(url: &str, message: &str) -> Option<Service> {
     let service = crate::registry::service_from_url(url).or_else(|| Service::from_url(url))?;
     if !is_auth_challenge(message) {

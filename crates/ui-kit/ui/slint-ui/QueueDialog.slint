@@ -417,6 +417,21 @@ export component QueueDialog inherits Rectangle {
                     }
                 }
             }
+
+            if root.show-play-playlist: HorizontalLayout {
+                padding-top: 4px;
+
+                FlatButton {
+                    height: 36px;
+                    horizontal-stretch: 1;
+                    label: "Play This Playlist";
+                    primary: true;
+                    clicked => {
+                        root.open = false;
+                        root.play-playlist-requested(root.browsed-playlist-id);
+                    }
+                }
+            }
         }
 
         // The menu overlay sits on top of the panel, so a click anywhere else
@@ -693,21 +708,6 @@ export component QueueDialog inherits Rectangle {
                             root.picker-open = false;
                         }
                     }
-                }
-            }
-        }
-
-        if root.show-play-playlist: HorizontalLayout {
-            padding-top: 4px;
-
-            FlatButton {
-                height: 36px;
-                horizontal-stretch: 1;
-                label: "Play This Playlist";
-                primary: true;
-                clicked => {
-                    root.open = false;
-                    root.play-playlist-requested(root.browsed-playlist-id);
                 }
             }
         }

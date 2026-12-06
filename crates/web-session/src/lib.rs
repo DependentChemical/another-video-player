@@ -14,7 +14,10 @@ pub use cookie::{
     Cookie, cookie_file, cookie_file_name, netscape_text, parse_netscape, read_file, signed_in,
     signed_in_file,
 };
-pub use registry::{Source, Sources};
+pub use registry::{
+    Source, Sources, always_refresh_cookies_for_url, requires_login_for_url,
+    use_cached_resolution_for_url,
+};
 
 /// The page used to verify whether the browser profile is signed in.
 ///

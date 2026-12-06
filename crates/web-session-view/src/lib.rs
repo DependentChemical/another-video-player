@@ -2,8 +2,8 @@
 //!
 //! Layer 2 adapter: it binds a browser to the sign-in capability of
 //! `web-session`, the same way `video-surface` binds the mpv renderer to the
-//! playback engine. The capability owns the rules — when a sign-in is needed
-//! and what the cookie file looks like — this crate owns the browser.
+//! playback engine. The capability owns the rules â€” when a sign-in is needed
+//! and what the cookie file looks like â€” this crate owns the browser.
 //!
 //! The helper is a program of its own rather than part of the player: a
 //! webview needs an event loop of its own, and a browser that misbehaves
@@ -157,31 +157,35 @@ fn create_window(app: &AppHandle, options: &Options) -> Result<WebviewWindow> {
     Ok(window)
 }
 
-/// One complete sign-in and export, running on a worker thread.
+/// One complete session export, running on a worker thread.
 fn session(window: &WebviewWindow, options: &Options, closed: &AtomicBool) -> Result<()> {
-    // The hidden check loads a real page that requires authentication, so a
-    // profile with stale or revoked cookies is not mistaken for a signed-in
-    // session just because a cookie file still exists.
-    match verify_session(window, options.service, HIDDEN_CHECK_TIMEOUT, closed) {
-        Wait::SignedIn => {}
-        Wait::Cancelled => return Err(Error::Cancelled),
-        Wait::TimedOut => {
-            emit_event("sign-in-required");
-            show_sign_in(window, options.service)?;
-            window.navigate(login_url(options.service))?;
-            match wait_for_interactive_sign_in(window, options.service, SIGN_IN_TIMEOUT, closed) {
-                Wait::SignedIn => {}
-                Wait::Cancelled => {
-                    emit_event("declined");
-                    return Err(Error::SignInDeclined);
+    let source = web_session::registry::source(options.service);
+    if source.requires_login() {
+        // The hidden check loads a real page that requires authentication, so a
+        // profile with stale or revoked cookies is not mistaken for a signed-in
+        // session just because a cookie file still exists.
+        match verify_session(window, options.service, HIDDEN_CHECK_TIMEOUT, closed) {
+            Wait::SignedIn => {}
+            Wait::Cancelled => return Err(Error::Cancelled),
+            Wait::TimedOut => {
+                emit_event("sign-in-required");
+                show_sign_in(window, options.service)?;
+                window.navigate(login_url(options.service))?;
+                match wait_for_interactive_sign_in(window, options.service, SIGN_IN_TIMEOUT, closed)
+                {
+                    Wait::SignedIn => {}
+                    Wait::Cancelled => {
+                        emit_event("declined");
+                        return Err(Error::SignInDeclined);
+                    }
+                    Wait::TimedOut => return Err(Error::TimedOut("the sign-in")),
                 }
-                Wait::TimedOut => return Err(Error::TimedOut("the sign-in")),
             }
         }
     }
 
-    // Loading the target lets the service refresh the cookies that only a
-    // real playback page sets before yt-dlp reads the file.
+    // Loading the target lets the service refresh or establish the cookies
+    // that a real playback page sets before yt-dlp reads the file.
     emit_event("regenerating");
     window.hide()?;
     window.navigate(options.target.clone())?;
@@ -196,7 +200,7 @@ fn session(window: &WebviewWindow, options: &Options, closed: &AtomicBool) -> Re
     Ok(())
 }
 
-/// The outcome of waiting for a signed-in profile.
+/// The outcome of waiting for a page or a signed-in profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wait {
     /// The profile is signed in.

@@ -34,7 +34,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Registers the internal source plugins so source-specific behavior is used.
 fn register_sources() {
     static SOURCES: &[&dyn web_session::Source] =
-        &[&source_youtube::SOURCE, &source_twitch::SOURCE];
+        &[&source_youtube::SOURCE, &source_twitch::SOURCE, &source_eporner::SOURCE];
     web_session::Sources::new(SOURCES).install();
 }
 
