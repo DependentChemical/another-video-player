@@ -64,6 +64,26 @@ impl Session {
         &self.cookies
     }
 
+    /// Refreshes cookies for a URL's source when that source supports it.
+    pub fn refresh_for_url(
+        &self,
+        url: &str,
+        notice: &Sender<Box<Message>>,
+    ) -> Result<Option<Service>, Error> {
+        let Some(source) = web_session::registry::from_url(url) else {
+            return Ok(None);
+        };
+        let service = source.service();
+        if source.requires_login() {
+            return Ok(Some(service));
+        }
+        app_logging::debug(format!(
+            "refreshing browser-session cookies for {}: url={}",
+            service, url
+        ));
+        self.sign_in(service, url, notice).map(|()| Some(service))
+    }
+
     /// Whether the helper is there.
     ///
     /// A build without it simply cannot sign in; the player reports the

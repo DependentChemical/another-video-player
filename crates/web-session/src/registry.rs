@@ -1,4 +1,4 @@
-//! The internal source plugin registry.
+﻿//! The internal source plugin registry.
 //!
 //! `web-session` defines the hook points and a generic default; concrete
 //! sources register themselves through the composition root so the rest of
@@ -45,6 +45,21 @@ pub trait Source: Send + Sync {
     /// Phrases in resolver errors that indicate an auth/session challenge.
     fn challenge_phrases(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Whether this source requires an interactive account sign-in.
+    fn requires_login(&self) -> bool {
+        !self.auth_cookie_names().is_empty()
+    }
+
+    /// Whether cookies should be refreshed before every resolve for this source.
+    fn always_refresh_cookies(&self) -> bool {
+        false
+    }
+
+    /// Whether a previously resolved source may be reused for this source.
+    fn use_cached_resolution(&self) -> bool {
+        true
     }
 
     /// The home page for a session of this source.
@@ -307,4 +322,19 @@ pub fn from_url(url: &str) -> Option<&'static dyn Source> {
 /// The service a URL belongs to using the active registry.
 pub fn service_from_url(url: &str) -> Option<Service> {
     from_url(url).map(|source| source.service())
+}
+
+/// Whether a URL belongs to a source that requires interactive sign-in.
+pub fn requires_login_for_url(url: &str) -> bool {
+    from_url(url).is_some_and(|source| source.requires_login())
+}
+
+/// Whether cookies should be refreshed before every resolve for a URL.
+pub fn always_refresh_cookies_for_url(url: &str) -> bool {
+    from_url(url).is_some_and(|source| source.always_refresh_cookies())
+}
+
+/// Whether a previously resolved source may be reused for a URL.
+pub fn use_cached_resolution_for_url(url: &str) -> bool {
+    from_url(url).is_none_or(|source| source.use_cached_resolution())
 }

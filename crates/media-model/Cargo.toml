@@ -1,7 +1,7 @@
 [package]
 name = "media-model"
 description = "Shared data types for Flatline: media sources, stream catalogs, qualities and playback plans."
-version = "0.4.82"
+version = "0.4.83"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

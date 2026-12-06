@@ -141,9 +141,15 @@ pub fn parse_netscape(text: &str) -> Vec<Cookie> {
     read_reader(text.as_bytes())
 }
 
-/// Whether the cookie file holds a signed-in session for the service.
+/// Whether the cookie file holds a usable session for the service.
 pub fn signed_in_file(service: Service, path: &Path) -> bool {
-    read_file(path).is_ok_and(|cookies| signed_in(service, &cookies))
+    read_file(path).is_ok_and(|cookies| {
+        if crate::registry::source(service).requires_login() {
+            signed_in(service, &cookies)
+        } else {
+            !cookies.is_empty()
+        }
+    })
 }
 
 fn auth_cookie_names(service: Service) -> &'static [&'static str] {

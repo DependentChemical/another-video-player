@@ -1,0 +1,13 @@
+﻿[package]
+name = "source-eporner"
+version = "0.4.81"
+edition = "2024"
+description = "Eporner-specific session/cookie behavior for Flatline"
+license = "MIT"
+repository = "https://github.com/you/flatline"
+publish = false
+
+[dependencies]
+media-model = { path = "../../media-model" }
+url = "2.5.4"
+web-session = { path = "../../web-session" }

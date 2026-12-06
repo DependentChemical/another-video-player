@@ -930,8 +930,17 @@ impl App {
                 let current_pos = queue.current().ok().flatten().map(|c| c.position).unwrap_or(-1);
                 let target = entries
                     .iter()
-                    .find(|e| e.position > current_pos && e.resolved_source.is_none())
-                    .or_else(|| entries.iter().find(|e| e.resolved_source.is_none()));
+                    .find(|e| {
+                        e.position > current_pos
+                            && e.resolved_source.is_none()
+                            && web_session::use_cached_resolution_for_url(&e.url)
+                    })
+                    .or_else(|| {
+                        entries.iter().find(|e| {
+                            e.resolved_source.is_none()
+                                && web_session::use_cached_resolution_for_url(&e.url)
+                        })
+                    });
                 let Some(target) = target else {
                     continue;
                 };
@@ -1500,7 +1509,8 @@ impl App {
                 return false;
             }
         };
-        if let Ok(source) = serde_json::to_string(&pending.source)
+        if web_session::use_cached_resolution_for_url(&pending.url)
+            && let Ok(source) = serde_json::to_string(&pending.source)
             && let Err(error) = self.queue.set_resolved_source(
                 entry.position,
                 Some(&source),
@@ -2841,7 +2851,8 @@ impl App {
         }
         match self.queue.current() {
             Ok(Some(entry)) => {
-                if let Some(json) = entry.resolved_source.as_deref()
+                if web_session::use_cached_resolution_for_url(&entry.url)
+                    && let Some(json) = entry.resolved_source.as_deref()
                     && let Ok(source) = serde_json::from_str::<MediaSource>(json)
                 {
                     let resolved_at = entry.resolved_at.unwrap_or_else(unix_time);
@@ -2927,7 +2938,8 @@ impl App {
         ) {
             app_logging::warning(format!("the active queue entry could not be updated: {error}"));
         }
-        if let Ok(json) = serde_json::to_string(&source)
+        if web_session::use_cached_resolution_for_url(url)
+            && let Ok(json) = serde_json::to_string(&source)
             && let Err(error) =
                 self.queue.set_resolved_source(current.position, Some(&json), Some(resolved_at))
         {
@@ -3992,8 +4004,12 @@ impl App {
         } else {
             (None, None)
         };
+        let source_url = self.state.lock().expect("the state is not poisoned").current_url.clone();
+        let merged_headers = merged_stream_headers(http_headers, source_url.as_deref());
+        let merged_cookies =
+            merged_stream_cookies(cookies, source_url.as_deref(), self.session.cookies_dir());
         self.engine
-            .apply_stream_request(http_headers, cookies)
+            .apply_stream_request(merged_headers.as_ref(), merged_cookies.as_deref())
             .map_err(|error| error.to_string())?;
 
         let request = match &plan.audio {
@@ -4674,10 +4690,12 @@ fn build_resolver(
         .with_proxy_pool(proxy_pool);
     let services: Vec<Service> = web_session::Sources::installed()
         .map(|sources| sources.all().iter().map(|source| source.service()).collect())
-        .unwrap_or_else(|| vec![Service::YouTube, Service::Twitch]);
+        .unwrap_or_else(|| vec![Service::YouTube, Service::Twitch, Service::Eporner]);
     for service in services {
         let path = web_session::cookie_file(cookies, service);
         if web_session::cookie::signed_in_file(service, &path) {
+            resolver = resolver.with_cookies(service, path);
+        } else if path.is_file() {
             resolver = resolver.with_cookies(service, path);
         }
     }
@@ -4823,6 +4841,10 @@ async fn resolve_document_with_session(
     if cancel.load(Ordering::SeqCst) || epoch_state.load(Ordering::SeqCst) != epoch {
         return Err(ResolveError::Cancelled);
     }
+    maybe_refresh_session_cookies(session, url, notice);
+    if cancel.load(Ordering::SeqCst) || epoch_state.load(Ordering::SeqCst) != epoch {
+        return Err(ResolveError::Cancelled);
+    }
     let first = resolver.resolve_document_with_cancel(url, cancel.clone(), pid.clone()).await;
     let error = match first {
         Ok(document) => return Ok(document),
@@ -4837,6 +4859,16 @@ async fn resolve_document_with_session(
 
     let message = error.to_string();
     let Some(service) = web_session::challenge_service(url, &message) else {
+        if web_session::always_refresh_cookies_for_url(url) {
+            app_logging::warning(format!(
+                "resolve failed for a cookie-refreshed source; retrying once after refreshing cookies: url={url} error={message}"
+            ));
+            maybe_refresh_session_cookies(session, url, notice);
+            if cancel.load(Ordering::SeqCst) || epoch_state.load(Ordering::SeqCst) != epoch {
+                return Err(ResolveError::Cancelled);
+            }
+            return resolver.resolve_document_with_cancel(url, cancel.clone(), pid.clone()).await;
+        }
         return Err(error);
     };
     sign_in_and_resolve_document(
@@ -4852,6 +4884,66 @@ async fn resolve_document_with_session(
         error,
     )
     .await
+}
+
+fn maybe_refresh_session_cookies(session: &Session, url: &str, notice: &Sender<Box<Message>>) {
+    if !web_session::always_refresh_cookies_for_url(url) {
+        return;
+    }
+    if let Err(problem) = session.refresh_for_url(url, notice) {
+        app_logging::warning(format!(
+            "cookie refresh failed before resolve; continuing with existing cookies: url={url} error={problem}"
+        ));
+    }
+}
+
+fn merged_stream_headers(
+    http_headers: Option<&std::collections::BTreeMap<String, String>>,
+    source_url: Option<&str>,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let mut merged = http_headers.cloned().unwrap_or_default();
+    let Some(source_url) = source_url else {
+        return if merged.is_empty() { None } else { Some(merged) };
+    };
+    let Some(source) = web_session::registry::from_url(source_url) else {
+        return if merged.is_empty() { None } else { Some(merged) };
+    };
+    if !source.always_refresh_cookies() {
+        return if merged.is_empty() { None } else { Some(merged) };
+    }
+    if !merged.keys().any(|name| name.eq_ignore_ascii_case("Referer")) {
+        merged.insert("Referer".to_string(), source_url.to_string());
+    }
+    if !merged.keys().any(|name| name.eq_ignore_ascii_case("Origin"))
+        && let Ok(url) = url::Url::parse(source_url)
+    {
+        let origin = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+        merged.insert("Origin".to_string(), origin);
+    }
+    if merged.is_empty() { None } else { Some(merged) }
+}
+
+fn merged_stream_cookies(
+    cookies: Option<&str>,
+    source_url: Option<&str>,
+    cookies_dir: &std::path::Path,
+) -> Option<String> {
+    if cookies.is_some_and(|value| !value.trim().is_empty()) {
+        return cookies.map(str::to_string);
+    }
+    let source_url = source_url?;
+    let source = web_session::registry::from_url(source_url)?;
+    if !source.always_refresh_cookies() {
+        return None;
+    }
+    let path = web_session::cookie_file(cookies_dir, source.service());
+    let pairs: Vec<String> = web_session::cookie::read_file(&path)
+        .ok()?
+        .into_iter()
+        .filter(|cookie| !cookie.name.is_empty() && !cookie.value.is_empty())
+        .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+        .collect();
+    if pairs.is_empty() { None } else { Some(pairs.join("; ")) }
 }
 
 /// Everything that can go wrong while running the application.

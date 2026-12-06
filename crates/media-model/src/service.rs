@@ -15,6 +15,8 @@ pub enum Service {
     YouTube,
     /// Twitch, including clips and other subdomains.
     Twitch,
+    /// Eporner, which may require browser-session cookies for playback.
+    Eporner,
 }
 
 impl Service {
@@ -40,6 +42,9 @@ impl Service {
         if host_is(&host, "twitch.tv") {
             return Some(Service::Twitch);
         }
+        if host_is(&host, "eporner.com") {
+            return Some(Service::Eporner);
+        }
         None
     }
 
@@ -48,6 +53,7 @@ impl Service {
         match self {
             Service::YouTube => "youtube",
             Service::Twitch => "twitch",
+            Service::Eporner => "eporner",
         }
     }
 
@@ -56,6 +62,7 @@ impl Service {
         match name {
             "youtube" => Some(Service::YouTube),
             "twitch" => Some(Service::Twitch),
+            "eporner" => Some(Service::Eporner),
             _ => None,
         }
     }
@@ -65,6 +72,7 @@ impl Service {
         match self {
             Service::YouTube => "YouTube",
             Service::Twitch => "Twitch",
+            Service::Eporner => "Eporner",
         }
     }
 }
@@ -110,12 +118,25 @@ mod tests {
     }
 
     #[test]
+    fn eporner_hosts_are_recognised() {
+        for url in [
+            "https://www.eporner.com/video-abc123/title/",
+            "https://eporner.com/hd-porn/abc123/title/",
+            "https://www.eporner.com/embed/abc123/",
+        ] {
+            assert_eq!(Service::from_url(url), Some(Service::Eporner), "{url}");
+        }
+    }
+
+    #[test]
     fn lookalike_hosts_are_not_recognised() {
         for url in [
             "https://youtube.com.example.org/watch?v=1",
             "https://notyoutube.com/watch?v=1",
             "https://nottwitch.tv/channel",
             "https://twitch.tv.example.org/channel",
+            "https://noteporner.com/video/1",
+            "https://eporner.com.example.org/video/1",
             "file:///video.mp4",
         ] {
             assert_eq!(Service::from_url(url), None, "{url}");
@@ -124,7 +145,7 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for service in [Service::YouTube, Service::Twitch] {
+        for service in [Service::YouTube, Service::Twitch, Service::Eporner] {
             assert_eq!(Service::from_name(service.name()), Some(service));
         }
         assert_eq!(Service::from_name("other"), None);
