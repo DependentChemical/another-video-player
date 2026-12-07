@@ -331,14 +331,16 @@ impl PlaylistSort {
 /// One entry of the playback history shown in the history dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryListEntry {
+    /// The stable URL hash, used to remove exactly one history entry.
+    pub id_hash: String,
     /// Human readable title of the media.
     pub title: String,
     /// The channel or uploader of the media, or its URL as a fallback.
     pub uploader: String,
     /// The URL the media can be resolved from again.
     pub url: String,
-    /// Unix timestamp when this history entry was last viewed.
-    pub updated_at: i64,
+    /// Unix timestamp when this history entry was saved into history.
+    pub saved_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,16 +365,6 @@ impl HistoryGroup {
             HistoryGroup::LastYear => "Last Year",
             HistoryGroup::Older => "Older",
         }
-    }
-
-    fn shows_last_viewed(self) -> bool {
-        matches!(
-            self,
-            HistoryGroup::Today
-                | HistoryGroup::Yesterday
-                | HistoryGroup::ThisWeek
-                | HistoryGroup::ThisMonth
-        )
     }
 }
 
@@ -416,17 +408,20 @@ fn history_group(updated_at: i64, now: chrono::DateTime<chrono::Local>) -> Histo
     }
 }
 
-fn history_last_viewed_label(updated_at: i64) -> String {
-    use chrono::Datelike;
+fn history_saved_label(saved_at: i64) -> String {
+    use chrono::{Datelike, Timelike};
 
-    let Some(entry_time) = history_local_time(updated_at) else {
+    let Some(entry_time) = history_local_time(saved_at) else {
         return String::new();
     };
     let date = entry_time.date_naive();
     let weekday = date.format("%A").to_string();
     let month = date.format("%B").to_string();
     let day = date.day();
-    format!("{weekday}, {day} {month}")
+    let year = date.year();
+    let hour = entry_time.hour();
+    let minute = entry_time.minute();
+    format!("{weekday}, {day} {month} {year} {hour:02}:{minute:02}")
 }
 
 /// The player window.
@@ -1019,18 +1014,17 @@ impl PlayerUi {
         let mut previous_group: Option<HistoryGroup> = None;
         let mut items = Vec::with_capacity(entries.len());
         for entry in entries {
-            let group = history_group(entry.updated_at, now);
+            let group = history_group(entry.saved_at, now);
             let show_header = previous_group != Some(group);
-            let show_date = group.shows_last_viewed();
-            let date_label =
-                if show_date { history_last_viewed_label(entry.updated_at) } else { String::new() };
+            let date_label = history_saved_label(entry.saved_at);
             items.push(HistoryItem {
+                id_hash: entry.id_hash.as_str().into(),
                 title: display_title(&entry.title).as_ref().into(),
                 uploader: entry.uploader.as_str().into(),
                 url: entry.url.as_str().into(),
                 group: group.label().into(),
                 show_header,
-                show_date,
+                show_date: true,
                 date_label: date_label.into(),
             });
             previous_group = Some(group);
@@ -1466,6 +1460,27 @@ impl PlayerUi {
     pub fn on_history_item_selected(&self, handler: impl Fn(String) + 'static) {
         self.window.on_history_item_selected(move |url| handler(url.to_string()));
     }
+
+    /// Called when the user removes a history entry.
+    ///
+    /// The argument is the stable URL hash of the entry.
+    pub fn on_history_remove_entry(&self, handler: impl Fn(String) + 'static) {
+        self.window.on_history_remove_entry(move |id_hash| handler(id_hash.to_string()));
+    }
+
+    /// Called when the user adds a history entry to an existing playlist.
+    ///
+    /// The arguments are the history entry's stable URL hash and target playlist id.
+    pub fn on_history_add_to_playlist(&self, handler: impl Fn(String, String) + 'static) {
+        self.window.on_history_add_to_playlist(move |id_hash, playlist| {
+            handler(id_hash.to_string(), playlist.to_string())
+        });
+    }
+
+    /// Called when the user adds a history entry to a playlist they create.
+    pub fn on_history_add_to_new_playlist(&self, handler: impl Fn(String) + 'static) {
+        self.window.on_history_add_to_new_playlist(move |id_hash| handler(id_hash.to_string()));
+    }
 }
 
 /// Converts host options into the model Slint understands.
@@ -1526,12 +1541,12 @@ mod tests {
     }
 
     #[test]
-    fn history_last_viewed_date_is_formatted_without_padding() {
+    fn history_saved_datetime_is_formatted_with_time() {
         use chrono::Datelike;
 
-        let viewed = local_datetime(2023, 11, 2, 12);
-        assert_eq!(viewed.weekday(), chrono::Weekday::Thu);
-        assert_eq!(history_last_viewed_label(viewed.timestamp()), "Thursday, 2 November");
+        let saved = local_datetime(2023, 11, 2, 12);
+        assert_eq!(saved.weekday(), chrono::Weekday::Thu);
+        assert_eq!(history_saved_label(saved.timestamp()), "Thursday, 2 November 2023 12:00");
     }
 
     #[test]
@@ -1562,16 +1577,18 @@ mod tests {
         let viewed_at = chrono::Local::now().timestamp();
         ui.show_history(&[
             HistoryListEntry {
+                id_hash: "hash_a".to_string(),
                 title: "First".to_string(),
                 uploader: "Uploader".to_string(),
                 url: "https://example.com/video".to_string(),
-                updated_at: viewed_at,
+                saved_at: viewed_at,
             },
             HistoryListEntry {
+                id_hash: "hash_b".to_string(),
                 title: "Second".to_string(),
                 uploader: "Uploader".to_string(),
                 url: "https://example.com/video-2".to_string(),
-                updated_at: viewed_at - 1,
+                saved_at: viewed_at - 1,
             },
         ]);
         assert!(ui.window().get_history_open());
@@ -1579,6 +1596,7 @@ mod tests {
         assert_eq!(history_items.row_count(), 2);
         let first_history = history_items.row_data(0).expect("the first history row exists");
         let second_history = history_items.row_data(1).expect("the second history row exists");
+        assert_eq!(first_history.id_hash, "hash_a");
         assert_eq!(first_history.group, "Today");
         assert!(first_history.show_header);
         assert!(first_history.show_date);
@@ -1586,6 +1604,27 @@ mod tests {
         assert_eq!(second_history.group, first_history.group);
         assert!(!second_history.show_header);
         assert!(second_history.show_date);
+
+        let removed = Rc::new(RefCell::new(Vec::new()));
+        let added = Rc::new(RefCell::new(Vec::new()));
+        let added_new = Rc::new(RefCell::new(Vec::new()));
+
+        let removed_sink = Rc::clone(&removed);
+        ui.on_history_remove_entry(move |id_hash| removed_sink.borrow_mut().push(id_hash));
+        let added_sink = Rc::clone(&added);
+        ui.on_history_add_to_playlist(move |id_hash, playlist| {
+            added_sink.borrow_mut().push((id_hash, playlist));
+        });
+        let added_new_sink = Rc::clone(&added_new);
+        ui.on_history_add_to_new_playlist(move |id_hash| added_new_sink.borrow_mut().push(id_hash));
+
+        ui.window().invoke_history_remove_entry("hash_a".into());
+        ui.window().invoke_history_add_to_playlist("hash_b".into(), "playlist".into());
+        ui.window().invoke_history_add_to_new_playlist("hash_c".into());
+
+        assert_eq!(removed.borrow().as_slice(), ["hash_a".to_string()]);
+        assert_eq!(added.borrow().as_slice(), [("hash_b".to_string(), "playlist".to_string())]);
+        assert_eq!(added_new.borrow().as_slice(), ["hash_c".to_string()]);
 
         // The host clears the URL entry once it has been processed.
         ui.set_url("https://example.com/video");

@@ -263,7 +263,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-core"
-version = "0.4.105"
+version = "0.4.106"
 dependencies = [
  "app-logging",
  "image",
@@ -4147,7 +4147,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "library"
-version = "0.4.90"
+version = "0.4.91"
 dependencies = [
  "app-logging",
  "database",
@@ -8234,7 +8234,7 @@ dependencies = [
 
 [[package]]
 name = "ui-kit"
-version = "0.4.93"
+version = "0.4.94"
 dependencies = [
  "arboard",
  "chrono",

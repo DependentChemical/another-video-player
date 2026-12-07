@@ -33,6 +33,7 @@ enum PendingUpdate {
 #[derive(Debug, Clone)]
 enum PlaylistIntent {
     AddEntry(i64),
+    AddHistory(String),
     MoveEntry(i64),
     AddPending,
     PlayPendingPlaylist,
@@ -579,17 +580,7 @@ impl Shell {
             let app = Arc::clone(&app);
             let ui_for_history = Rc::clone(&ui);
             ui.on_history_requested(move || {
-                let entries: Vec<HistoryListEntry> = app
-                    .history_entries()
-                    .into_iter()
-                    .map(|entry| HistoryListEntry {
-                        title: entry.title,
-                        uploader: entry.uploader.unwrap_or_else(|| entry.url.clone()),
-                        url: entry.url,
-                        updated_at: entry.updated_at,
-                    })
-                    .collect();
-                ui_for_history.show_history(&entries);
+                show_history(&app, &ui_for_history);
             });
         }
         {
@@ -724,6 +715,46 @@ impl Shell {
             let loading = Rc::clone(&loading);
             ui.on_history_item_selected(move |url| {
                 start_load(&app, &ui_for_history, &loading, url.as_str());
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_history = Rc::clone(&ui);
+            ui.on_history_remove_entry(move |id_hash| {
+                if !app.remove_history_entry(id_hash.as_str()) {
+                    app_logging::warning(format!(
+                        "the history entry could not be removed: id_hash={id_hash}"
+                    ));
+                    ui_for_history.show_toast("The history entry could not be removed");
+                }
+                show_history(&app, &ui_for_history);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_history = Rc::clone(&ui);
+            let loading = Rc::clone(&loading);
+            let browsed = Rc::clone(&browsed_playlist);
+            ui.on_history_add_to_playlist(move |id_hash, playlist_id| {
+                let target = playlist_name(&app, playlist_id.as_str())
+                    .unwrap_or_else(|| "the playlist".to_string());
+                playlist_action(
+                    &app,
+                    &ui_for_history,
+                    &loading,
+                    &browsed,
+                    PlaylistIntent::AddHistory(id_hash.to_string()),
+                    playlist_id.as_str(),
+                    &target,
+                );
+            });
+        }
+        {
+            let ui_for_create = Rc::clone(&ui);
+            let intent = Rc::clone(&playlist_intent);
+            ui.on_history_add_to_new_playlist(move |id_hash| {
+                *intent.borrow_mut() = Some(PlaylistIntent::AddHistory(id_hash.to_string()));
+                ui_for_create.show_create_playlist();
             });
         }
         {
@@ -1122,6 +1153,24 @@ fn player_to_slider_volume(volume: f64) -> f64 {
     100.0 * (volume / 100.0).powi(3)
 }
 
+fn history_list(app: &App) -> Vec<HistoryListEntry> {
+    app.history_entries()
+        .into_iter()
+        .map(|entry| HistoryListEntry {
+            id_hash: entry.id_hash,
+            uploader: entry.uploader.unwrap_or_else(|| entry.url.clone()),
+            url: entry.url,
+            title: entry.title,
+            saved_at: entry.saved_at,
+        })
+        .collect()
+}
+
+fn show_history(app: &App, ui: &PlayerUi) {
+    ui.set_playlists(&playlist_list(app));
+    ui.show_history(&history_list(app));
+}
+
 /// Turns stored queue entries into the rows the dialog draws.
 fn queue_entries_to_ui(app: &App, entries: Vec<library::QueueEntry>) -> Vec<QueueListEntry> {
     entries
@@ -1279,6 +1328,14 @@ fn playlist_action(
                 ui.show_toast("The video could not be added to the playlist");
             }
             refresh_queue_dialog(app, ui, browsed);
+        }
+        PlaylistIntent::AddHistory(id_hash) => {
+            if app.add_history_entry_to_playlist(&id_hash, playlist_id) {
+                ui.show_toast(&format!("Added to {target_name}"));
+            } else {
+                ui.show_toast("The video could not be added to the playlist");
+            }
+            ui.set_playlists(&playlist_list(app));
         }
         PlaylistIntent::MoveEntry(entry_id) => {
             let moved = if let Some(source) = browsed.borrow().clone() {

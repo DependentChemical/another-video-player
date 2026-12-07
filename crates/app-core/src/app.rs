@@ -1973,6 +1973,44 @@ impl App {
         }
     }
 
+    /// Removes one history entry by its stable URL hash.
+    pub fn remove_history_entry(&self, id_hash: &str) -> bool {
+        match self.queue.history_remove(id_hash) {
+            Ok(removed) => removed,
+            Err(error) => {
+                app_logging::error(format!(
+                    "the history entry could not be removed: id_hash={id_hash} error={error}"
+                ));
+                false
+            }
+        }
+    }
+
+    /// Adds a history entry to another playlist without carrying over sources.
+    pub fn add_history_entry_to_playlist(&self, id_hash: &str, playlist_id: &str) -> bool {
+        match self.queue.history_add_to_playlist(id_hash, playlist_id) {
+            Ok(Some(entry)) => {
+                app_logging::notice(format!(
+                    "user added a history video to playlist: url={} title=\"{}\" id_hash={id_hash} playlist_id={playlist_id} action=copy",
+                    entry.url, entry.title
+                ));
+                true
+            }
+            Ok(None) => {
+                app_logging::warning(format!(
+                    "the history entry to copy was not found: id_hash={id_hash} playlist_id={playlist_id}"
+                ));
+                false
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "the history video could not be added to the playlist: id_hash={id_hash} playlist_id={playlist_id} error={error}"
+                ));
+                false
+            }
+        }
+    }
+
     pub fn play_queue_entry(&self, id: i64) -> bool {
         let epoch = self.preempt_ytdlp();
         match self.queue.set_current(id) {
@@ -3821,6 +3859,7 @@ impl App {
         let should_save = state
             .last_history_save
             .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(20));
+        let mark_saved = state.last_history_save.is_none();
 
         if !should_save {
             return;
@@ -3845,6 +3884,7 @@ impl App {
             thumbnail_url.as_deref(),
             uploader.as_deref(),
             position,
+            mark_saved,
         ) {
             app_logging::warning(format!("failed to save history position: {error}"));
         } else {
