@@ -899,11 +899,12 @@ impl Shell {
     pub fn run(self) {
         self.ui.show();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ui.run()));
-        if outcome.is_err()
-            && let Some((title, message)) = crate::fatal::take_pending()
-        {
-            self.ui.show_fatal(&title, &message);
-            self.ui.run();
+        if outcome.is_err() {
+            self.app.shutdown();
+            if let Some((title, message)) = crate::fatal::take_pending() {
+                self.ui.show_fatal(&title, &message);
+                self.ui.run();
+            }
         }
     }
 
@@ -1642,16 +1643,27 @@ fn tick(
         }
     }
 
-    drain_engine_events(app, loading);
+    let eof_occurred = drain_engine_events(app, loading);
 
-    // Save playback position to history periodically (for non-live videos)
-    app.save_history_position();
-    app.apply_sponsorblock_skips();
-
-    // keep-open leaves the completed file loaded, so advance from the
-    // persistent EOF property instead of waiting for the file-unload event.
-    if loading.observe_eof(app.engine().is_eof()) && app.advance() {
-        loading.parsing_next();
+    let eof_pending = loading.observe_eof(app.engine().is_eof());
+    if eof_pending {
+        // Completed video reset wins; no stale periodic/near-end write may follow.
+        if app.advance_after_eof() {
+            loading.parsing_next();
+        }
+    } else if !eof_occurred {
+        // Apply a SponsorBlock seek first, then persist the actual target.
+        let sponsorblock_target = app.apply_sponsorblock_skips();
+        match sponsorblock_target {
+            Some(target) => {
+                if let Err(error) = app.flush_history_position_at(target) {
+                    app_logging::warning(format!(
+                        "failed to save history after SponsorBlock skip: {error}"
+                    ));
+                }
+            }
+            None => app.save_history_position(),
+        }
     }
 
     loading.observe(app.engine().is_active(), app.engine().is_buffering());
@@ -1681,7 +1693,9 @@ fn tick(
 }
 
 /// Handles mpv events that are queued before or during a UI refresh.
-fn drain_engine_events(app: &App, loading: &mut Loading) {
+/// Returns whether any event reported normal end-of-file.
+fn drain_engine_events(app: &App, loading: &mut Loading) -> bool {
+    let mut eof_occurred = false;
     while let Some(event) = app.engine().poll_event() {
         match event {
             EngineEvent::StartFile => {
@@ -1706,16 +1720,26 @@ fn drain_engine_events(app: &App, loading: &mut Loading) {
                 loading.file_ended(failure.clone());
                 // Reset history position when video finishes normally (not error/stop)
                 if reason == EndReason::Eof {
-                    app.reset_history_position();
-                } else if reason == EndReason::Error {
-                    // Schedule a retry for playback errors
-                    if let Some(url) = app.current_url() {
-                        let stale_reresolve = app.handle_playback_error(
-                            url,
-                            failure.unwrap_or_else(|| "playback failed".to_string()),
-                        );
-                        if stale_reresolve {
-                            loading.resolve_started();
+                    eof_occurred = true;
+                    if let Err(error) = app.reset_history_position() {
+                        app_logging::warning(format!("failed to reset history position: {error}"));
+                    }
+                } else {
+                    if let Err(error) = app.flush_history_position() {
+                        app_logging::warning(format!(
+                            "failed to flush history when playback ended: {error}"
+                        ));
+                    }
+                    if reason == EndReason::Error {
+                        // Schedule a retry for playback errors
+                        if let Some(url) = app.current_url() {
+                            let stale_reresolve = app.handle_playback_error(
+                                url,
+                                failure.unwrap_or_else(|| "playback failed".to_string()),
+                            );
+                            if stale_reresolve {
+                                loading.resolve_started();
+                            }
                         }
                     }
                 }
@@ -1724,6 +1748,7 @@ fn drain_engine_events(app: &App, loading: &mut Loading) {
             EngineEvent::Shutdown => {}
         }
     }
+    eof_occurred
 }
 
 /// The label shown in the settings menu for the currently selected source.

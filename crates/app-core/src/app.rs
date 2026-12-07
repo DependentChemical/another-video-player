@@ -25,6 +25,12 @@ use crate::timeline::{LiveAxis, Timeline};
 /// How often Flatline checks GitHub for application and tool updates.
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
+/// Fallback interval for persisting scrubber progress while no forced flush occurs.
+const HISTORY_SAVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Remaining-video threshold at which a saved scrubber resets to the start.
+const HISTORY_RESET_REMAINING_SECONDS: f64 = 5.0;
+
 /// The keys the geometry of the window is stored under.
 const WINDOW_WIDTH_KEY: &str = "window.width";
 const WINDOW_HEIGHT_KEY: &str = "window.height";
@@ -455,8 +461,14 @@ struct State {
     current_thumbnail_url: Option<String>,
     /// The uploader of the currently playing video, for history tracking.
     current_uploader: Option<String>,
-    /// Last time we saved history position (to throttle saves to ~20s intervals).
+    /// Last time we saved history position (to throttle periodic saves).
     last_history_save: Option<Instant>,
+    /// Last scrubber reading known to be valid for the current video.
+    last_known_position: Option<f64>,
+    /// Currently playing session; rejects stale writes after transitions.
+    history_session: u64,
+    /// Session whose completed history was reset to start; suppresses stale saves.
+    history_reset_session: Option<u64>,
     /// The URL currently being resolved (for retry purposes).
     resolving_url: Option<String>,
     /// Retry state for the current URL.
@@ -1032,6 +1044,9 @@ impl App {
         let mut url = url.trim().to_string();
         if url.is_empty() {
             return;
+        }
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!("failed to flush history before new input: {error}"));
         }
         if source_youtube::matches_url(&url) {
             url = source_youtube::processing_url(&url);
@@ -2036,11 +2051,21 @@ impl App {
 
     fn interrupt_playback(&self) {
         app_logging::debug("interrupting the current playback and clearing transient state");
-        let _ = self.engine.stop();
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!(
+                "failed to flush history before stopping playback: {error}"
+            ));
+        }
+        if let Err(error) = self.engine.stop() {
+            app_logging::warning(format!("failed to stop playback: {error}"));
+        }
         self.clear_retry();
         self.auto_force_ipv4.store(false, Ordering::SeqCst);
         *self.pending.lock().expect("the pending media is not poisoned") = None;
-        let mut state = self.state.lock().expect("the state is not poisoned");
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         state.pending_restore = PendingRestore::default();
         state.resolving_url = None;
         state.current_id_hash = None;
@@ -2049,6 +2074,9 @@ impl App {
         state.current_thumbnail_url = None;
         state.current_uploader = None;
         state.last_history_save = None;
+        state.last_known_position = None;
+        state.history_session = state.history_session.wrapping_add(1);
+        state.history_reset_session = None;
         state.sponsorblock_segments.clear();
         state.sponsorblock_suppressed = None;
     }
@@ -2062,6 +2090,11 @@ impl App {
     }
 
     pub fn remove_queue_entry(&self, id: i64) -> QueueRemoval {
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!(
+                "failed to flush history before removing an entry: {error}"
+            ));
+        }
         match self.queue.remove_entry(id) {
             Ok(Some(entry)) => {
                 app_logging::notice(format!(
@@ -2118,6 +2151,18 @@ impl App {
     /// and the entry it lands on is resolved again, because an extractor may
     /// have changed since the entry was added.
     pub fn advance(&self) -> bool {
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!("failed to flush history before advancing: {error}"));
+        }
+        self.advance_without_history_flush()
+    }
+
+    /// Advances after a normally finished video whose checkpoint was reset to start.
+    pub fn advance_after_eof(&self) -> bool {
+        self.advance_without_history_flush()
+    }
+
+    fn advance_without_history_flush(&self) -> bool {
         match self.queue.advance() {
             Ok(Some(entry)) => {
                 app_logging::notice(format!(
@@ -2305,6 +2350,11 @@ impl App {
 
     /// Removes an entry from a specific playlist.
     pub fn remove_playlist_entry(&self, playlist_id: &str, id: i64) -> bool {
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!(
+                "failed to flush history before removing a playlist entry: {error}"
+            ));
+        }
         let Some(active) = self.active_playlist() else { return false };
         if active.id == playlist_id {
             return self.remove_queue_entry(id).removed;
@@ -2574,6 +2624,11 @@ impl App {
     /// thumbnail still used elsewhere in the library is kept. History is not
     /// affected.
     pub fn clear_active_queue(&self) -> Result<(), String> {
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!(
+                "failed to flush history before clearing playlist: {error}"
+            ));
+        }
         match self.queue.clear() {
             Ok(removed) => {
                 self.release_entry_thumbnails(&removed);
@@ -2667,6 +2722,11 @@ impl App {
         entry_id: i64,
         playlist_id: &str,
     ) -> Option<QueueRemoval> {
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!(
+                "failed to flush history before moving an entry: {error}"
+            ));
+        }
         let active = self.active_playlist()?;
         if source_playlist_id == active.id {
             return match self.queue.move_entry_to_playlist(entry_id, playlist_id) {
@@ -3080,15 +3140,16 @@ impl App {
 
         // Check history for saved playback position (only for non-live videos).
         let mut history_position = if !source.is_live {
-            self.queue.history_get(&id_hash).ok().flatten().map(|entry| entry.position_seconds)
+            self.queue
+                .history_get(&id_hash)
+                .ok()
+                .flatten()
+                .and_then(|entry| valid_scrubber_position(entry.position_seconds))
         } else {
             None
         };
-        if let (Some(position), Some(duration)) = (history_position, source.duration)
-            && duration.is_finite()
-            && duration > 0.0
-            && position.is_finite()
-            && position >= (duration - 5.0).max(0.0)
+        if let Some(position) = history_position
+            && should_reset_history_position(position, source.duration)
         {
             history_position = None;
             if let Err(error) = self.queue.history_reset_position(&id_hash) {
@@ -3110,6 +3171,9 @@ impl App {
             state.current_thumbnail_url = loaded.thumbnail_url.clone();
             state.current_uploader = loaded.uploader.clone();
             state.last_history_save = None;
+            state.last_known_position = Some(history_position.unwrap_or(0.0));
+            state.history_session = state.history_session.wrapping_add(1);
+            state.history_reset_session = None;
             state.sponsorblock_segments = sponsorblock_segments;
             state.sponsorblock_suppressed = None;
             state.resolving_url = None;
@@ -3205,6 +3269,9 @@ impl App {
         if !self.expects_resolved_url(&url) {
             return;
         }
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!("failed to flush history after resolver error: {error}"));
+        }
         {
             let mut state = self.state.lock().expect("the state is not poisoned");
             if state.resolving_url.as_deref() == Some(url.as_str()) {
@@ -3277,10 +3344,19 @@ impl App {
 
     /// Checks if any retry is due and executes it.
     pub fn check_retries(&self) -> Option<RetryKind> {
-        let (url, kind) = {
-            let mut state = self.state.lock().expect("the state is not poisoned");
-            state.retry.take_due()?
+        let retry_due = {
+            let mut state = match self.state.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            state.retry.take_due()
         };
+        let (url, kind) = retry_due?;
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!(
+                "failed to flush history before retrying playback: {error}"
+            ));
+        }
         let epoch = self.ytdlp_epoch.load(Ordering::SeqCst);
         app_logging::notice(format!("retrying now: kind={kind:?} url={url} reason=retry"));
         Some(match kind {
@@ -3350,6 +3426,11 @@ impl App {
         audio: Option<String>,
         muxed: Option<String>,
     ) {
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!(
+                "failed to flush history before switching sources: {error}"
+            ));
+        }
         let (quality, video, audio, muxed) = match muxed {
             Some(id) => {
                 (Quality::Streams { video: Some(id.clone()), audio: None }, None, None, Some(id))
@@ -3382,11 +3463,15 @@ impl App {
             state.is_live
         };
         let pending = {
-            let _state = self.state.lock().expect("the state is not poisoned");
+            let state = match self.state.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             if is_live {
                 Some(PendingSeek::LiveEdge)
             } else {
-                let position = self.engine.position().max(0.0);
+                let read_position = self.engine.position_opt().and_then(valid_scrubber_position);
+                let position = read_position.or(state.last_known_position).unwrap_or(0.0);
                 (position > 0.0).then_some(PendingSeek::Position(position))
             }
         };
@@ -3424,6 +3509,11 @@ impl App {
 
     /// Switches between playing and paused.
     pub fn toggle_play(&self) {
+        if let Err(error) = self.flush_history_position() {
+            app_logging::warning(format!(
+                "failed to flush history before pausing or resuming: {error}"
+            ));
+        }
         if let Err(error) = self.engine.toggle_pause() {
             self.report(error.to_string());
         }
@@ -3441,9 +3531,41 @@ impl App {
         } else {
             seconds
         };
+        if !target.is_finite() || target < 0.0 {
+            self.report("the requested scrubber position is invalid".to_string());
+            return;
+        }
+        let was_live = self.is_live();
         self.suppress_sponsorblock_at(target);
-        if let Err(error) = self.engine.seek(target) {
-            self.report(error.to_string());
+        match self.engine.seek(target) {
+            Ok(()) => {
+                if !was_live {
+                    match self.state.lock() {
+                        Ok(mut state) => {
+                            state.last_known_position = Some(target);
+                            state.history_reset_session = None;
+                        }
+                        Err(poisoned) => {
+                            let mut state = poisoned.into_inner();
+                            state.last_known_position = Some(target);
+                            state.history_reset_session = None;
+                        }
+                    }
+                    if let Err(error) = self.flush_history_position_at(target) {
+                        app_logging::warning(format!(
+                            "failed to flush history after seeking: {error}"
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                self.report(error.to_string());
+                if !was_live && let Err(flush_error) = self.flush_history_position() {
+                    app_logging::warning(format!(
+                        "failed to preserve history after failed seek: {flush_error}"
+                    ));
+                }
+            }
         }
     }
 
@@ -3451,10 +3573,50 @@ impl App {
     ///
     /// This is the fast replay of a live stream.
     pub fn seek_back(&self, seconds: f64) {
-        let target = (self.engine.position() - seconds.abs()).max(0.0);
+        let amount = seconds.abs();
+        if !amount.is_finite() {
+            self.report("the requested seek distance is invalid".to_string());
+            return;
+        }
+        if self.is_live() {
+            let target = (self.engine.position() - amount).max(0.0);
+            self.suppress_sponsorblock_at(target);
+            if let Err(error) = self.engine.seek_relative(-amount) {
+                self.report(error.to_string());
+            }
+            return;
+        }
+
+        let current_position = match self.engine.position_opt().and_then(valid_scrubber_position) {
+            Some(position) => position,
+            None => {
+                if let Err(error) = self.flush_history_position() {
+                    app_logging::warning(format!("failed to preserve checkpoint: {error}"));
+                }
+                self.report("the current scrubber reading is invalid".to_string());
+                return;
+            }
+        };
+        let target = (current_position - amount).max(0.0);
         self.suppress_sponsorblock_at(target);
-        if let Err(error) = self.engine.seek_relative(-seconds.abs()) {
-            self.report(error.to_string());
+        match self.engine.seek_relative(-amount) {
+            Ok(()) => {
+                match self.state.lock() {
+                    Ok(mut state) => state.last_known_position = Some(target),
+                    Err(poisoned) => poisoned.into_inner().last_known_position = Some(target),
+                }
+                if let Err(error) = self.flush_history_position_at(target) {
+                    app_logging::warning(format!("failed to flush history after seeking: {error}"));
+                }
+            }
+            Err(error) => {
+                self.report(error.to_string());
+                if let Err(flush_error) = self.flush_history_position() {
+                    app_logging::warning(format!(
+                        "failed to preserve history after failed seek: {flush_error}"
+                    ));
+                }
+            }
         }
     }
 
@@ -3843,93 +4005,201 @@ impl App {
         }
     }
 
-    /// Saves the current playback position to history (throttled to ~20s intervals).
+    /// Saves periodic playback position; `HISTORY_SAVE_INTERVAL` bounds routine writes.
     pub fn save_history_position(&self) {
-        let mut state = self.state.lock().expect("the state is not poisoned");
-        if state.is_live {
-            return; // Don't save history for live streams
+        if let Err(error) = self.persist_current_history(false, None) {
+            app_logging::warning(format!("failed to save history position: {error}"));
         }
-        let Some(id_hash) = state.current_id_hash.take() else {
-            return;
+    }
+
+    /// Immediately persists the currently readable scrubber position.
+    pub fn flush_history_position(&self) -> Result<(), String> {
+        self.persist_current_history(true, None)
+    }
+
+    /// Immediately persists an explicit scrubber target for the currently playing video.
+    pub fn flush_history_position_at(&self, position: f64) -> Result<(), String> {
+        self.persist_current_history(true, Some(position))
+    }
+
+    fn persist_current_history(
+        &self,
+        force: bool,
+        position_override: Option<f64>,
+    ) -> Result<(), String> {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
         };
-        // Put it back after checking
-        state.current_id_hash = Some(id_hash.clone());
+        if state.is_live || state.history_reset_session == Some(state.history_session) {
+            return Ok(());
+        }
+        let Some(id_hash) = state.current_id_hash.clone() else {
+            return Ok(());
+        };
+        if id_hash.is_empty() {
+            return Ok(());
+        }
 
         let now = Instant::now();
-        let should_save = state
-            .last_history_save
-            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(20));
-        let mark_saved = state.last_history_save.is_none();
-
+        let should_save = force
+            || state
+                .last_history_save
+                .is_none_or(|last| now.duration_since(last) >= HISTORY_SAVE_INTERVAL);
         if !should_save {
-            return;
+            return Ok(());
         }
 
-        let position = self.engine.position().max(0.0);
         let Some(url) = state.current_url.clone() else {
-            return;
+            return Err("the currently playing video has no URL for history".to_string());
         };
         let Some(title) = state.current_title.clone() else {
-            return;
+            return Err("the currently playing video has no title for history".to_string());
         };
         let thumbnail_url = state.current_thumbnail_url.clone();
         let uploader = state.current_uploader.clone();
+        let mark_saved = state.last_history_save.is_none();
+        let session = state.history_session;
+
+        let invalid_read_message =
+            "the current scrubber reading is invalid; preserving the last checkpoint".to_string();
+        let read_position = match position_override {
+            Some(position) => valid_scrubber_position(position),
+            None => self.engine.position_opt().and_then(valid_scrubber_position),
+        };
+        let raw_position = match read_position {
+            Some(position) => position,
+            None => match state.last_known_position.and_then(valid_scrubber_position) {
+                Some(last_known_position) => {
+                    app_logging::warning(&invalid_read_message);
+                    last_known_position
+                }
+                None => return Err(invalid_read_message),
+            },
+        };
+        state.last_known_position = Some(raw_position);
+
+        let engine_duration = positive_finite(self.engine.duration());
+        let source_duration =
+            state.source.as_ref().and_then(|source| source.duration).and_then(positive_finite);
+        let duration = engine_duration.or(source_duration);
+        let position_to_write = history_position_to_write(raw_position, duration);
 
         drop(state); // Release lock before DB operation
 
-        if let Err(error) = self.queue.history_upsert(
-            &id_hash,
-            &url,
-            &title,
-            thumbnail_url.as_deref(),
-            uploader.as_deref(),
-            position,
-            mark_saved,
-        ) {
-            app_logging::warning(format!("failed to save history position: {error}"));
-        } else {
-            // Update last save time
-            if let Ok(mut state) = self.state.lock() {
-                state.last_history_save = Some(now);
-            }
+        self.queue
+            .history_upsert(
+                &id_hash,
+                &url,
+                &title,
+                thumbnail_url.as_deref(),
+                uploader.as_deref(),
+                position_to_write,
+                mark_saved,
+            )
+            .map_err(|error| format!("history database write failed: {error}"))?;
+
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.history_session == session
+            && state.current_id_hash.as_deref() == Some(id_hash.as_str())
+        {
+            state.last_history_save = Some(now);
         }
+        Ok(())
     }
 
-    /// Resets the history position to 0 (called when video finishes).
-    pub fn reset_history_position(&self) {
-        let state = self.state.lock().expect("the state is not poisoned");
-        let Some(id_hash) = state.current_id_hash.clone() else {
-            return;
+    /// Resets history position to start only because video finished normally.
+    pub fn reset_history_position(&self) -> Result<(), String> {
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
         };
+        let Some(id_hash) = state.current_id_hash.clone() else {
+            return Ok(());
+        };
+        let session = state.history_session;
         drop(state);
 
-        if let Err(error) = self.queue.history_reset_position(&id_hash) {
-            app_logging::warning(format!("failed to reset history position: {error}"));
-        }
-    }
+        self.queue
+            .history_reset_position(&id_hash)
+            .map_err(|error| format!("history reset failed: {error}"))?;
 
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.history_session == session
+            && state.current_id_hash.as_deref() == Some(id_hash.as_str())
+        {
+            state.history_reset_session = Some(session);
+            state.last_known_position = Some(0.0);
+        }
+        Ok(())
+    }
+}
+
+/// Returns a finite, non-negative scrubber reading.
+fn valid_scrubber_position(position: f64) -> Option<f64> {
+    (position.is_finite() && position >= 0.0).then_some(position)
+}
+
+/// Returns a finite, positive value.
+fn positive_finite(value: f64) -> Option<f64> {
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+/// Whether a saved checkpoint should restart because too little of the video remains.
+fn should_reset_history_position(position: f64, duration: Option<f64>) -> bool {
+    let Some(duration) = duration.and_then(positive_finite) else {
+        return false;
+    };
+    valid_scrubber_position(position)
+        .is_some_and(|position| position >= (duration - HISTORY_RESET_REMAINING_SECONDS).max(0.0))
+}
+
+/// The persisted scrubber value after near-end reset handling.
+fn history_position_to_write(position: f64, duration: Option<f64>) -> f64 {
+    match valid_scrubber_position(position) {
+        Some(position) if !should_reset_history_position(position, duration) => position,
+        _ => 0.0,
+    }
+}
+
+impl App {
     /// Applies SponsorBlock skips for the current playback position.
     ///
     /// Manual seeks can land inside a skip range to let the user watch it once;
     /// normal playback skips enabled ranges automatically. Overlapping enabled
     /// segments are merged so the range is skipped in a single seek.
-    pub fn apply_sponsorblock_skips(&self) {
+    /// Returns the intended target when a seek was accepted.
+    pub fn apply_sponsorblock_skips(&self) -> Option<f64> {
         if self.engine.is_idle() {
-            return;
+            return None;
         }
-        let position = self.engine.position();
-        if !position.is_finite() || position < 0.0 {
-            return;
-        }
+        let position = match self.engine.position_opt().and_then(valid_scrubber_position) {
+            Some(position) => position,
+            None => {
+                app_logging::warning(
+                    "SponsorBlock scrubber reading is invalid; preserving last checkpoint",
+                );
+                return None;
+            }
+        };
         let duration = self.engine.duration();
-        let mut state = self.state.lock().expect("the state is not poisoned");
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if state.is_live || state.sponsorblock_segments.is_empty() {
             state.sponsorblock_suppressed = None;
-            return;
+            return None;
         }
         // Wait until the media duration is known and the player is seekable.
         if !duration.is_finite() || duration <= 0.0 {
-            return;
+            return None;
         }
 
         let segments = state.sponsorblock_segments.clone();
@@ -3938,7 +4208,7 @@ impl App {
         });
         if ranges.is_empty() {
             state.sponsorblock_suppressed = None;
-            return;
+            return None;
         }
 
         if let Some((start, end)) = state.sponsorblock_suppressed {
@@ -3946,32 +4216,27 @@ impl App {
             // auto-skip. Once playback leaves it, normal skip rules resume so a
             // later scrub back before the range will skip it again.
             if position + 0.05 >= start && position < end - 0.05 {
-                return;
+                return None;
             }
             state.sponsorblock_suppressed = None;
         }
 
-        let Some(range) = ranges
+        let range = ranges
             .iter()
             .find(|range| position + 0.05 >= range.start && position < range.end - 0.05)
-            .cloned()
-        else {
-            return;
-        };
+            .cloned()?;
 
         // Skip to the merged range end in one seek. Wait until the target is
         // within mpv's reported seekable range to avoid ignored/failed seeks
         // (e.g. during startup or for segments starting at 0:00).
         let desired = range.end.min((duration - 0.05).max(0.0));
-        let Some(edge) = self.engine.seekable_end() else {
-            return;
-        };
+        let edge = self.engine.seekable_end()?;
         if !edge.is_finite() || edge < desired - 0.05 {
-            return;
+            return None;
         }
         let target = desired.min(edge).max(0.0);
-        if target <= position + 0.05 {
-            return;
+        if !target.is_finite() || target <= position + 0.05 {
+            return None;
         }
 
         let fully_skippable = target >= range.end - 0.05;
@@ -3990,12 +4255,23 @@ impl App {
                 "failed to auto-skip SponsorBlock segment: category={} target={target:.3}s error={error}",
                 range.category
             ));
-            let mut state = self.state.lock().expect("the state is not poisoned");
+            let mut state = match self.state.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             if state.sponsorblock_suppressed == Some((range.start, range.end)) {
                 state.sponsorblock_suppressed = None;
             }
-        } else if fully_skippable {
-            self.toast(format!("Skipped {}", sponsorblock_skip_label(&range.category)));
+            None
+        } else {
+            match self.state.lock() {
+                Ok(mut state) => state.last_known_position = Some(target),
+                Err(poisoned) => poisoned.into_inner().last_known_position = Some(target),
+            }
+            if fully_skippable {
+                self.toast(format!("Skipped {}", sponsorblock_skip_label(&range.category)));
+            }
+            Some(target)
         }
     }
 
@@ -5020,6 +5296,69 @@ impl std::error::Error for Error {}
 mod tests {
     use super::*;
     use media_model::{AudioStream, VideoStream};
+
+    #[test]
+    fn scrubber_readings_require_finite_non_negative_positions() {
+        assert_eq!(valid_scrubber_position(0.0), Some(0.0));
+        assert_eq!(valid_scrubber_position(12.5), Some(12.5));
+        assert_eq!(valid_scrubber_position(-1.0), None);
+        assert_eq!(valid_scrubber_position(f64::NAN), None);
+        assert_eq!(valid_scrubber_position(f64::INFINITY), None);
+        assert_eq!(valid_scrubber_position(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn history_save_interval_is_ten_seconds_fallback() {
+        assert_eq!(HISTORY_SAVE_INTERVAL, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn reset_threshold_is_five_seconds_remaining() {
+        let duration = Some(100.0);
+        let threshold = 100.0 - HISTORY_RESET_REMAINING_SECONDS;
+        let epsilon = 1e-6;
+
+        assert!(!should_reset_history_position(threshold - epsilon, duration));
+        assert!(should_reset_history_position(threshold, duration));
+        assert!(should_reset_history_position(threshold + epsilon, duration));
+        assert!(should_reset_history_position(100.0, duration));
+        assert!(should_reset_history_position(101.0, duration));
+    }
+
+    #[test]
+    fn history_position_writes_zero_at_or_past_reset_threshold() {
+        let duration = Some(100.0);
+        let threshold = 100.0 - HISTORY_RESET_REMAINING_SECONDS;
+        let epsilon = 1e-6;
+
+        assert_eq!(history_position_to_write(0.0, duration), 0.0);
+        assert_eq!(history_position_to_write(50.0, duration), 50.0);
+        assert_eq!(history_position_to_write(threshold - epsilon, duration), threshold - epsilon);
+        assert_eq!(history_position_to_write(threshold, duration), 0.0);
+        assert_eq!(history_position_to_write(threshold + epsilon, duration), 0.0);
+        assert_eq!(history_position_to_write(100.0, duration), 0.0);
+    }
+
+    #[test]
+    fn reset_threshold_handles_short_unknown_and_invalid_duration() {
+        assert!(should_reset_history_position(0.0, Some(5.0)));
+        assert!(should_reset_history_position(0.0, Some(1.0)));
+        assert!(should_reset_history_position(0.0, Some(0.1)));
+        assert!(!should_reset_history_position(50.0, None));
+        assert!(!should_reset_history_position(50.0, Some(0.0)));
+        assert!(!should_reset_history_position(50.0, Some(-1.0)));
+        assert!(!should_reset_history_position(50.0, Some(f64::NAN)));
+        assert!(!should_reset_history_position(50.0, Some(f64::INFINITY)));
+    }
+
+    #[test]
+    fn reset_threshold_does_not_trigger_for_invalid_positions() {
+        let duration = Some(100.0);
+        assert!(!should_reset_history_position(-1.0, duration));
+        assert!(!should_reset_history_position(f64::NAN, duration));
+        assert!(!should_reset_history_position(f64::INFINITY, duration));
+        assert!(!should_reset_history_position(f64::NEG_INFINITY, duration));
+    }
 
     fn video(id: &str, height: Option<u32>, has_audio: bool) -> VideoStream {
         VideoStream {
