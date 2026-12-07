@@ -1,14 +1,34 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { CloseButton } from "../widgets.slint";
-import { HistoryItem } from "types.slint";
+import {
+    CloseButton, DeleteIcon, FlatButton, Icon, MoreIcon
+} from "../widgets.slint";
+import { HistoryItem, PlaylistItem } from "types.slint";
 
 // The list of videos that were played before, shown from the sidebar.
 export component HistoryDialog inherits Rectangle {
     in-out property <bool> open: false;
     in property <[HistoryItem]> items: [];
+    in property <[PlaylistItem]> playlists: [];
     callback item-selected(string);
+    callback history-remove-entry(string);
+    callback history-add-to-playlist(string, string);
+    callback history-add-to-new-playlist(string);
     callback dismissed();
+
+    private property <bool> menu-open: false;
+    private property <string> menu-entry-id: "";
+    private property <bool> picker-open: false;
+    private property <length> menu-anchor-x: 0px;
+    private property <length> menu-anchor-y: 0px;
+    private property <length> button-size: 32px;
+
+    changed open => {
+        if !self.open {
+            self.menu-open = false;
+            self.picker-open = false;
+        }
+    }
 
     background: #00000088;
 
@@ -70,49 +90,290 @@ export component HistoryDialog inherits Rectangle {
                     spacing: 4px;
                     padding-right: 12px;
 
-                    for item in root.items: Rectangle {
-                        border-radius: 8px;
-                        background: touch.has-hover ? Theme.elevated : transparent;
+                    for item in root.items: VerticalLayout {
+                        spacing: 4px;
 
-                        HorizontalLayout {
-                            padding: 8px;
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            alignment: start;
-                            cross-axis-alignment: start;
+                        if item.show-header: Text {
+                            text: item.group;
+                            color: Theme.accent;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
 
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                spacing: 2px;
+                        Rectangle {
+                            border-radius: 8px;
+                            background: (touch.has-hover || option-touch.has-hover || delete-touch.has-hover)
+                                ? Theme.elevated
+                                : transparent;
+
+                            HorizontalLayout {
+                                padding: 8px;
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 12px;
                                 alignment: start;
+                                cross-axis-alignment: start;
 
-                                Text {
-                                    text: item.title;
-                                    color: Theme.fg;
-                                    font-size: 13px;
-                                    wrap: word-wrap;
+                                clickable := Rectangle {
+                                    horizontal-stretch: 1;
                                     min-width: 0px;
-                                    vertical-alignment: center;
+                                    background: transparent;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 2px;
+                                        alignment: start;
+
+                                        Text {
+                                            text: item.title;
+                                            color: Theme.fg;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                            min-width: 0px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Text {
+                                            text: item.uploader;
+                                            color: Theme.muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                            max-lines: 1;
+                                            overflow: clip;
+                                            vertical-alignment: center;
+                                        }
+
+                                        if item.show-date: Text {
+                                            text: item.date-label;
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            wrap: no-wrap;
+                                            overflow: clip;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    touch := TouchArea {
+                                        clicked => {
+                                            root.open = false;
+                                            root.item-selected(item.url);
+                                        }
+                                    }
                                 }
 
-                                Text {
-                                    text: item.uploader;
-                                    color: Theme.muted;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                    max-lines: 1;
-                                    overflow: clip;
-                                    vertical-alignment: center;
+                                HorizontalLayout {
+                                    horizontal-stretch: 0;
+                                    spacing: 4px;
+                                    alignment: end;
+                                    cross-axis-alignment: center;
+
+                                    option-button := Rectangle {
+                                        width: root.button-size;
+                                        height: root.button-size;
+                                        border-radius: 6px;
+                                        background: option-touch.has-hover ? Theme.elevated : transparent;
+
+                                        MoreIcon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            ink: option-touch.has-hover ? Theme.fg : Theme.muted;
+                                        }
+
+                                        option-touch := TouchArea {
+                                            clicked => {
+                                                root.menu-anchor-x = option-button.absolute-position.x
+                                                    - panel.absolute-position.x + option-button.width;
+                                                root.menu-anchor-y = option-button.absolute-position.y
+                                                    - panel.absolute-position.y + option-button.height + 4px;
+                                                root.menu-open = true;
+                                                root.menu-entry-id = item.id-hash;
+                                            }
+                                        }
+                                    }
+
+                                    delete-button := Rectangle {
+                                        width: root.button-size;
+                                        height: root.button-size;
+                                        border-radius: 6px;
+                                        background: delete-touch.has-hover ? Theme.danger : transparent;
+
+                                        DeleteIcon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            ink: delete-touch.has-hover ? Theme.on-accent : Theme.muted;
+                                        }
+
+                                        delete-touch := TouchArea {
+                                            clicked => {
+                                                root.history-remove-entry(item.id-hash);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
 
-                        touch := TouchArea {
-                            clicked => {
-                                root.open = false;
-                                root.item-selected(item.url);
+        if root.menu-open: Rectangle {
+            width: panel.width;
+            height: panel.height;
+            background: transparent;
+
+            overlay-touch := TouchArea {
+                clicked => {
+                    root.menu-open = false;
+                }
+            }
+
+            menu := Rectangle {
+                x: min(max(8px, root.menu-anchor-x - self.width),
+                    panel.width - self.width - 8px);
+                y: min(root.menu-anchor-y, panel.height - self.height - 8px);
+                width: menu-layout.preferred-width;
+                height: menu-layout.preferred-height;
+                background: Theme.panel;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.border;
+                drop-shadow-blur: 8px;
+                drop-shadow-color: #00000080;
+
+                menu-layout := VerticalLayout {
+                    padding: 4px;
+                    spacing: 2px;
+                    alignment: start;
+
+                    Rectangle {
+                        height: 32px;
+                        border-radius: 4px;
+                        background: playlist-touch.has-hover ? Theme.elevated : transparent;
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            cross-axis-alignment: center;
+
+                            Icon {
+                                glyph: "\u{e405}";
+                                size: 16px;
+                                ink: playlist-touch.has-hover ? Theme.accent : Theme.muted;
                             }
+                            Text {
+                                text: "Add to Playlist";
+                                color: Theme.fg;
+                                font-size: 13px;
+                                horizontal-stretch: 1;
+                                horizontal-alignment: left;
+                            }
+                        }
+
+                        playlist-touch := TouchArea {
+                            clicked => {
+                                root.menu-open = false;
+                                root.picker-open = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.picker-open: Rectangle {
+            width: panel.width;
+            height: panel.height;
+            background: #00000066;
+
+            TouchArea {
+                clicked => {
+                    root.picker-open = false;
+                }
+            }
+
+            picker := Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: min(parent.width - 40px, 360px);
+                height: min(parent.height - 40px, 420px);
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.panel;
+                drop-shadow-blur: 18px;
+                drop-shadow-color: #000000c0;
+
+                TouchArea { }
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "Add to Playlist";
+                        color: Theme.fg;
+                        font-size: 15px;
+                        font-weight: 600;
+                    }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            padding-right: 10px;
+
+                            for playlist in root.playlists: Rectangle {
+                                height: 40px;
+                                border-radius: 6px;
+                                background: picker-touch.has-hover ? Theme.elevated : transparent;
+
+                                HorizontalLayout {
+                                    alignment: start;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    cross-axis-alignment: center;
+
+                                    Text {
+                                        text: playlist.name;
+                                        color: Theme.fg;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: left;
+                                    }
+                                }
+
+                                picker-touch := TouchArea {
+                                    clicked => {
+                                        root.picker-open = false;
+                                        root.history-add-to-playlist(root.menu-entry-id, playlist.id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    FlatButton {
+                        height: 32px;
+                        label: "Add to New Playlist";
+                        primary: true;
+                        clicked => {
+                            root.picker-open = false;
+                            root.history-add-to-new-playlist(root.menu-entry-id);
+                        }
+                    }
+
+                    FlatButton {
+                        height: 32px;
+                        label: "Cancel";
+                        clicked => {
+                            root.picker-open = false;
                         }
                     }
                 }

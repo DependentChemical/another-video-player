@@ -12,6 +12,12 @@ export component TopBar inherits Rectangle {
         url-input.clear-focus();
     }
 
+    public function url-bar-contains(x: length, y: length) -> bool {
+        let pos = url-field.absolute-position;
+        return x >= pos.x && x < pos.x + url-field.width
+            && y >= pos.y && y < pos.y + url-field.height;
+    }
+
     height: Theme.bar-height;
     background: Theme.panel;
 

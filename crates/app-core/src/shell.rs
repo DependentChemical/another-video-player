@@ -33,6 +33,7 @@ enum PendingUpdate {
 #[derive(Debug, Clone)]
 enum PlaylistIntent {
     AddEntry(i64),
+    AddHistory(String),
     MoveEntry(i64),
     AddPending,
     PlayPendingPlaylist,
@@ -153,6 +154,7 @@ impl Shell {
             let app_for_close = Arc::clone(&app);
             let last_pointer_activity = Rc::clone(&last_pointer_activity);
             let mut window_icon = Some(icon);
+            let cursor_pos = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
             window.on_winit_window_event(move |slint_window, event| {
                 if let Some(icon) = window_icon.take() {
                     let applied = slint_window.with_winit_window(|native_window| {
@@ -192,6 +194,23 @@ impl Shell {
                         last_pointer_activity.set(Instant::now());
                         EventResult::Propagate
                     }
+                    winit::event::WindowEvent::CursorMoved { position, .. } => {
+                        cursor_pos.set((position.x, position.y));
+                        EventResult::Propagate
+                    }
+                    winit::event::WindowEvent::MouseInput { state, .. }
+                        if *state == winit::event::ElementState::Pressed =>
+                    {
+                        let (x, y) = cursor_pos.get();
+                        let scale = slint_window.scale_factor() as f64;
+                        let scale = if scale > 0.0 { scale } else { 1.0 };
+                        let inside =
+                            ui_for_events.url_bar_contains((x / scale) as f32, (y / scale) as f32);
+                        if !inside {
+                            ui_for_events.blur_url();
+                        }
+                        EventResult::Propagate
+                    }
                     winit::event::WindowEvent::Focused(false) => {
                         // The window lost the focus, so the URL bar is not
                         // the place the user works in any more.
@@ -217,7 +236,7 @@ impl Shell {
         {
             let ui_for_outside = Rc::clone(&ui);
             ui.on_outside_clicked(move || {
-                release_empty_url_bar(&ui_for_outside);
+                ui_for_outside.blur_url();
             });
         }
         {
@@ -561,16 +580,7 @@ impl Shell {
             let app = Arc::clone(&app);
             let ui_for_history = Rc::clone(&ui);
             ui.on_history_requested(move || {
-                let entries: Vec<HistoryListEntry> = app
-                    .history_entries()
-                    .into_iter()
-                    .map(|entry| HistoryListEntry {
-                        title: entry.title,
-                        uploader: entry.uploader.unwrap_or_else(|| entry.url.clone()),
-                        url: entry.url,
-                    })
-                    .collect();
-                ui_for_history.show_history(&entries);
+                show_history(&app, &ui_for_history);
             });
         }
         {
@@ -584,7 +594,7 @@ impl Shell {
                     if app.play_playlist_entry(playlist_id.as_str(), id as i64) {
                         *browsed.borrow_mut() = None;
                         loading.borrow_mut().resolve_started();
-                        show_active_queue(&app, &ui_for_queue);
+                        ui_for_queue.close_queue();
                     }
                 } else if app.play_queue_entry(id as i64) {
                     loading.borrow_mut().resolve_started();
@@ -612,7 +622,7 @@ impl Shell {
                     if app.refresh_playlist_entry_sources(playlist_id.as_str(), id as i64) {
                         loading.borrow_mut().resolve_started();
                         *browsed.borrow_mut() = None;
-                        show_active_queue(&app, &ui_for_queue);
+                        ui_for_queue.close_queue();
                     }
                     return;
                 }
@@ -693,7 +703,7 @@ impl Shell {
                 if app.play_playlist(playlist_id.as_str()) {
                     *browsed.borrow_mut() = None;
                     loading.borrow_mut().resolve_started();
-                    show_active_queue(&app, &ui_for_queue);
+                    ui_for_queue.close_queue();
                 } else {
                     show_browsed_playlist(&app, &ui_for_queue, &browsed, playlist_id.as_str());
                 }
@@ -705,6 +715,46 @@ impl Shell {
             let loading = Rc::clone(&loading);
             ui.on_history_item_selected(move |url| {
                 start_load(&app, &ui_for_history, &loading, url.as_str());
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_history = Rc::clone(&ui);
+            ui.on_history_remove_entry(move |id_hash| {
+                if !app.remove_history_entry(id_hash.as_str()) {
+                    app_logging::warning(format!(
+                        "the history entry could not be removed: id_hash={id_hash}"
+                    ));
+                    ui_for_history.show_toast("The history entry could not be removed");
+                }
+                show_history(&app, &ui_for_history);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_history = Rc::clone(&ui);
+            let loading = Rc::clone(&loading);
+            let browsed = Rc::clone(&browsed_playlist);
+            ui.on_history_add_to_playlist(move |id_hash, playlist_id| {
+                let target = playlist_name(&app, playlist_id.as_str())
+                    .unwrap_or_else(|| "the playlist".to_string());
+                playlist_action(
+                    &app,
+                    &ui_for_history,
+                    &loading,
+                    &browsed,
+                    PlaylistIntent::AddHistory(id_hash.to_string()),
+                    playlist_id.as_str(),
+                    &target,
+                );
+            });
+        }
+        {
+            let ui_for_create = Rc::clone(&ui);
+            let intent = Rc::clone(&playlist_intent);
+            ui.on_history_add_to_new_playlist(move |id_hash| {
+                *intent.borrow_mut() = Some(PlaylistIntent::AddHistory(id_hash.to_string()));
+                ui_for_create.show_create_playlist();
             });
         }
         {
@@ -849,11 +899,12 @@ impl Shell {
     pub fn run(self) {
         self.ui.show();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ui.run()));
-        if outcome.is_err()
-            && let Some((title, message)) = crate::fatal::take_pending()
-        {
-            self.ui.show_fatal(&title, &message);
-            self.ui.run();
+        if outcome.is_err() {
+            self.app.shutdown();
+            if let Some((title, message)) = crate::fatal::take_pending() {
+                self.ui.show_fatal(&title, &message);
+                self.ui.run();
+            }
         }
     }
 
@@ -1103,6 +1154,24 @@ fn player_to_slider_volume(volume: f64) -> f64 {
     100.0 * (volume / 100.0).powi(3)
 }
 
+fn history_list(app: &App) -> Vec<HistoryListEntry> {
+    app.history_entries()
+        .into_iter()
+        .map(|entry| HistoryListEntry {
+            id_hash: entry.id_hash,
+            uploader: entry.uploader.unwrap_or_else(|| entry.url.clone()),
+            url: entry.url,
+            title: entry.title,
+            saved_at: entry.saved_at,
+        })
+        .collect()
+}
+
+fn show_history(app: &App, ui: &PlayerUi) {
+    ui.set_playlists(&playlist_list(app));
+    ui.show_history(&history_list(app));
+}
+
 /// Turns stored queue entries into the rows the dialog draws.
 fn queue_entries_to_ui(app: &App, entries: Vec<library::QueueEntry>) -> Vec<QueueListEntry> {
     entries
@@ -1261,6 +1330,14 @@ fn playlist_action(
             }
             refresh_queue_dialog(app, ui, browsed);
         }
+        PlaylistIntent::AddHistory(id_hash) => {
+            if app.add_history_entry_to_playlist(&id_hash, playlist_id) {
+                ui.show_toast(&format!("Added to {target_name}"));
+            } else {
+                ui.show_toast("The video could not be added to the playlist");
+            }
+            ui.set_playlists(&playlist_list(app));
+        }
         PlaylistIntent::MoveEntry(entry_id) => {
             let moved = if let Some(source) = browsed.borrow().clone() {
                 app.move_playlist_entry_to_playlist(&source, entry_id, playlist_id)
@@ -1298,7 +1375,7 @@ fn playlist_action(
                 ui.hide_pending();
                 loading.borrow_mut().resolve_started();
                 *browsed.borrow_mut() = None;
-                show_active_queue(app, ui);
+                ui.close_queue();
             } else {
                 ui.show_toast("The playlist could not be played");
             }
@@ -1566,16 +1643,27 @@ fn tick(
         }
     }
 
-    drain_engine_events(app, loading);
+    let eof_occurred = drain_engine_events(app, loading);
 
-    // Save playback position to history periodically (for non-live videos)
-    app.save_history_position();
-    app.apply_sponsorblock_skips();
-
-    // keep-open leaves the completed file loaded, so advance from the
-    // persistent EOF property instead of waiting for the file-unload event.
-    if loading.observe_eof(app.engine().is_eof()) && app.advance() {
-        loading.parsing_next();
+    let eof_pending = loading.observe_eof(app.engine().is_eof());
+    if eof_pending {
+        // Completed video reset wins; no stale periodic/near-end write may follow.
+        if app.advance_after_eof() {
+            loading.parsing_next();
+        }
+    } else if !eof_occurred {
+        // Apply a SponsorBlock seek first, then persist the actual target.
+        let sponsorblock_target = app.apply_sponsorblock_skips();
+        match sponsorblock_target {
+            Some(target) => {
+                if let Err(error) = app.flush_history_position_at(target) {
+                    app_logging::warning(format!(
+                        "failed to save history after SponsorBlock skip: {error}"
+                    ));
+                }
+            }
+            None => app.save_history_position(),
+        }
     }
 
     loading.observe(app.engine().is_active(), app.engine().is_buffering());
@@ -1605,7 +1693,9 @@ fn tick(
 }
 
 /// Handles mpv events that are queued before or during a UI refresh.
-fn drain_engine_events(app: &App, loading: &mut Loading) {
+/// Returns whether any event reported normal end-of-file.
+fn drain_engine_events(app: &App, loading: &mut Loading) -> bool {
+    let mut eof_occurred = false;
     while let Some(event) = app.engine().poll_event() {
         match event {
             EngineEvent::StartFile => {
@@ -1630,16 +1720,26 @@ fn drain_engine_events(app: &App, loading: &mut Loading) {
                 loading.file_ended(failure.clone());
                 // Reset history position when video finishes normally (not error/stop)
                 if reason == EndReason::Eof {
-                    app.reset_history_position();
-                } else if reason == EndReason::Error {
-                    // Schedule a retry for playback errors
-                    if let Some(url) = app.current_url() {
-                        let stale_reresolve = app.handle_playback_error(
-                            url,
-                            failure.unwrap_or_else(|| "playback failed".to_string()),
-                        );
-                        if stale_reresolve {
-                            loading.resolve_started();
+                    eof_occurred = true;
+                    if let Err(error) = app.reset_history_position() {
+                        app_logging::warning(format!("failed to reset history position: {error}"));
+                    }
+                } else {
+                    if let Err(error) = app.flush_history_position() {
+                        app_logging::warning(format!(
+                            "failed to flush history when playback ended: {error}"
+                        ));
+                    }
+                    if reason == EndReason::Error {
+                        // Schedule a retry for playback errors
+                        if let Some(url) = app.current_url() {
+                            let stale_reresolve = app.handle_playback_error(
+                                url,
+                                failure.unwrap_or_else(|| "playback failed".to_string()),
+                            );
+                            if stale_reresolve {
+                                loading.resolve_started();
+                            }
                         }
                     }
                 }
@@ -1648,6 +1748,7 @@ fn drain_engine_events(app: &App, loading: &mut Loading) {
             EngineEvent::Shutdown => {}
         }
     }
+    eof_occurred
 }
 
 /// The label shown in the settings menu for the currently selected source.

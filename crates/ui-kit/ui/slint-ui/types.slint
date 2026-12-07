@@ -43,9 +43,19 @@ export struct QueueItem {
 
 /// One row of the history dialog.
 export struct HistoryItem {
+    /// The stable URL hash used to remove exactly one history entry.
+    id-hash: string,
     title: string,
     uploader: string,
     url: string,
+    /// The recency group this entry belongs to.
+    group: string,
+    /// Whether a group header is rendered above this entry.
+    show-header: bool,
+    /// Whether the saved datetime is rendered at the bottom.
+    show-date: bool,
+    /// The datetime this entry was saved into history, formatted for display.
+    date-label: string,
 }
 
 /// One playlist in the playlist list and every playlist picker.

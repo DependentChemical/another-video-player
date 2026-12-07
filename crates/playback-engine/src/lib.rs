@@ -516,6 +516,11 @@ impl Engine {
         self.core.get_property::<f64>("time-pos").unwrap_or(0.0)
     }
 
+    /// The current playback position when the player can report a readable value.
+    pub fn position_opt(&self) -> Option<f64> {
+        self.core.get_property::<f64>("time-pos").ok()
+    }
+
     /// The duration of the current media in seconds.
     pub fn duration(&self) -> f64 {
         self.core.get_property::<f64>("duration").unwrap_or(0.0)

@@ -177,6 +177,8 @@ pub struct HistoryEntry {
     pub uploader: Option<String>,
     /// Last known playback position in seconds.
     pub position_seconds: f64,
+    /// Unix timestamp when this history entry was saved into history.
+    pub saved_at: i64,
     /// Unix timestamp when this history entry was last updated.
     pub updated_at: i64,
 }
@@ -254,6 +256,7 @@ impl Queue {
                         thumbnail_url TEXT,
                         uploader TEXT,
                         position_seconds REAL NOT NULL DEFAULT 0,
+                        saved_at INTEGER NOT NULL DEFAULT 0,
                         updated_at INTEGER NOT NULL
                     );
                     CREATE TABLE IF NOT EXISTS playlist_table (
@@ -284,6 +287,14 @@ impl Queue {
                 // treated as unmodified since the epoch; any later change
                 // overwrites it. Stored as a full timestamp (date + time).
                 ensure_column(connection, "updated_at", "INTEGER NOT NULL DEFAULT 0")?;
+                ensure_table_column(
+                    connection,
+                    "history",
+                    "saved_at",
+                    "INTEGER NOT NULL DEFAULT 0",
+                )?;
+                connection
+                    .execute("UPDATE history SET saved_at = updated_at WHERE saved_at = 0", [])?;
                 // Create indexes after columns exist
                 connection.execute_batch(
                     "CREATE INDEX IF NOT EXISTS active_queue_position
@@ -294,6 +305,8 @@ impl Queue {
                         ON thumbnail_cache(thumbnail_id);
                     CREATE INDEX IF NOT EXISTS history_updated_at
                         ON history(updated_at);
+                    CREATE INDEX IF NOT EXISTS history_saved_at
+                        ON history(saved_at);
                     CREATE INDEX IF NOT EXISTS playlist_table_name
                         ON playlist_table(name);",
                 )?;
@@ -1840,7 +1853,7 @@ impl Queue {
             .with_connection(|connection| {
                 connection
                     .query_row(
-                        "SELECT id_hash, url, title, thumbnail_url, uploader, position_seconds, updated_at
+                        "SELECT id_hash, url, title, thumbnail_url, uploader, position_seconds, saved_at, updated_at
                          FROM history WHERE id_hash = ?1",
                         params![id_hash],
                         history_from_row,
@@ -1851,6 +1864,10 @@ impl Queue {
     }
 
     /// Updates or inserts a history entry with the current playback position.
+    ///
+    /// `mark_saved` records a fresh save into history for an existing video;
+    /// periodic playback updates leave the original save timestamp untouched.
+    #[allow(clippy::too_many_arguments)]
     pub fn history_upsert(
         &self,
         id_hash: &str,
@@ -1859,25 +1876,80 @@ impl Queue {
         thumbnail_url: Option<&str>,
         uploader: Option<&str>,
         position_seconds: f64,
+        mark_saved: bool,
     ) -> Result<(), Error> {
         let now = unix_time();
         self.db
             .with_connection(|connection| {
                 connection.execute(
-                    "INSERT INTO history (id_hash, url, title, thumbnail_url, uploader, position_seconds, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "INSERT INTO history
+                        (id_hash, url, title, thumbnail_url, uploader, position_seconds, saved_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT(id_hash) DO UPDATE SET
                          url = excluded.url,
                          title = excluded.title,
                          thumbnail_url = excluded.thumbnail_url,
                          uploader = excluded.uploader,
                          position_seconds = excluded.position_seconds,
+                         saved_at = CASE WHEN ?9 THEN excluded.saved_at ELSE history.saved_at END,
                          updated_at = excluded.updated_at",
-                    params![id_hash, url, title, thumbnail_url, uploader, position_seconds, now],
+                    params![
+                        id_hash,
+                        url,
+                        title,
+                        thumbnail_url,
+                        uploader,
+                        position_seconds,
+                        now,
+                        now,
+                        mark_saved as i64
+                    ],
                 )?;
                 Ok(())
             })
             .map_err(Error::from)
+    }
+
+    /// Removes one history entry by its stable URL hash.
+    pub fn history_remove(&self, id_hash: &str) -> Result<bool, Error> {
+        self.db
+            .with_connection(|connection| {
+                let removed = connection
+                    .execute("DELETE FROM history WHERE id_hash = ?1", params![id_hash])?;
+                Ok(removed > 0)
+            })
+            .map_err(Error::from)
+    }
+
+    /// Copies a history entry into a playlist without carrying over playback sources.
+    pub fn history_add_to_playlist(
+        &self,
+        id_hash: &str,
+        playlist_id: &str,
+    ) -> Result<Option<QueueEntry>, Error> {
+        let Some(entry) = self.history_get(id_hash)? else {
+            return Ok(None);
+        };
+        let thumbnail_urls = entry.thumbnail_url.clone().into_iter().collect::<Vec<_>>();
+        let queued = QueueEntry {
+            id: 0,
+            position: 0,
+            url: entry.url,
+            title: entry.title,
+            thumbnail: None,
+            thumbnail_url: entry.thumbnail_url,
+            thumbnail_urls,
+            uploader: entry.uploader,
+            id_hash: entry.id_hash,
+            current: false,
+            resolved_source: None,
+            resolved_at: None,
+            selected_video: None,
+            selected_audio: None,
+            selected_muxed: None,
+        };
+        let inserted = self.push_entry_to_playlist(playlist_id, &queued)?;
+        Ok(Some(inserted))
     }
 
     /// Resets the playback position for a history entry to 0 (video finished).
@@ -1894,13 +1966,13 @@ impl Queue {
             .map_err(Error::from)
     }
 
-    /// Returns all history entries, most recently updated first.
+    /// Returns all history entries, most recently saved first.
     pub fn history_all(&self) -> Result<Vec<HistoryEntry>, Error> {
         self.db
             .with_connection(|connection| {
                 let mut statement = connection.prepare(
-                    "SELECT id_hash, url, title, thumbnail_url, uploader, position_seconds, updated_at
-                     FROM history ORDER BY updated_at DESC",
+                    "SELECT id_hash, url, title, thumbnail_url, uploader, position_seconds, saved_at, updated_at
+                     FROM history ORDER BY saved_at DESC",
                 )?;
                 let rows = statement.query_map([], history_from_row)?;
                 rows.collect::<Result<Vec<_>, _>>()
@@ -2292,7 +2364,8 @@ fn history_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         thumbnail_url: row.get(3)?,
         uploader: row.get(4)?,
         position_seconds: row.get(5)?,
-        updated_at: row.get(6)?,
+        saved_at: row.get(6)?,
+        updated_at: row.get(7)?,
     })
 }
 
@@ -3229,6 +3302,7 @@ mod tests {
                 Some("http://thumb"),
                 Some("Uploader"),
                 42.5,
+                true,
             )
             .expect("upsert works");
         let entry = queue.history_get(id_hash).expect("get works").expect("entry exists");
@@ -3238,6 +3312,8 @@ mod tests {
         assert_eq!(entry.thumbnail_url.as_deref(), Some("http://thumb"));
         assert_eq!(entry.uploader.as_deref(), Some("Uploader"));
         assert_eq!(entry.position_seconds, 42.5);
+        assert!(entry.saved_at > 0);
+        assert!(entry.updated_at > 0);
     }
 
     #[test]
@@ -3245,13 +3321,61 @@ mod tests {
         let queue = queue();
         let id_hash = "test_hash_456";
         queue
-            .history_upsert(id_hash, "https://example.com/video", "Test Video", None, None, 10.0)
+            .history_upsert(
+                id_hash,
+                "https://example.com/video",
+                "Test Video",
+                None,
+                None,
+                10.0,
+                true,
+            )
             .expect("first upsert works");
         queue
-            .history_upsert(id_hash, "https://example.com/video", "Test Video", None, None, 55.0)
+            .history_upsert(
+                id_hash,
+                "https://example.com/video",
+                "Test Video",
+                None,
+                None,
+                55.0,
+                false,
+            )
             .expect("second upsert works");
         let entry = queue.history_get(id_hash).expect("get works").expect("entry exists");
         assert_eq!(entry.position_seconds, 55.0);
+    }
+
+    #[test]
+    fn history_periodic_updates_keep_saved_at() {
+        let queue = queue();
+        let id_hash = "test_hash_saved_at";
+        queue
+            .history_upsert(
+                id_hash,
+                "https://example.com/video",
+                "Test Video",
+                None,
+                None,
+                10.0,
+                true,
+            )
+            .expect("first upsert works");
+        let saved_at =
+            queue.history_get(id_hash).expect("get works").expect("entry exists").saved_at;
+        queue
+            .history_upsert(
+                id_hash,
+                "https://example.com/video",
+                "Test Video",
+                None,
+                None,
+                55.0,
+                false,
+            )
+            .expect("second upsert works");
+        let entry = queue.history_get(id_hash).expect("get works").expect("entry exists");
+        assert_eq!(entry.saved_at, saved_at);
     }
 
     #[test]
@@ -3259,24 +3383,150 @@ mod tests {
         let queue = queue();
         let id_hash = "test_hash_789";
         queue
-            .history_upsert(id_hash, "https://example.com/video", "Test Video", None, None, 100.0)
+            .history_upsert(
+                id_hash,
+                "https://example.com/video",
+                "Test Video",
+                None,
+                None,
+                100.0,
+                true,
+            )
             .expect("upsert works");
+        let saved_at =
+            queue.history_get(id_hash).expect("get works").expect("entry exists").saved_at;
         queue.history_reset_position(id_hash).expect("reset works");
         let entry = queue.history_get(id_hash).expect("get works").expect("entry exists");
         assert_eq!(entry.position_seconds, 0.0);
+        assert_eq!(entry.saved_at, saved_at);
+    }
+
+    #[test]
+    fn history_single_copy_per_video_replaced_by_newer() {
+        let queue = queue();
+        let id_hash = "test_hash_replace";
+        queue
+            .history_upsert(
+                id_hash,
+                "https://example.com/video",
+                "Old Video",
+                Some("http://old-thumb"),
+                Some("Old Uploader"),
+                10.0,
+                true,
+            )
+            .expect("first upsert works");
+        queue
+            .history_upsert(
+                id_hash,
+                "https://example.com/video?again=1",
+                "New Video",
+                Some("http://new-thumb"),
+                Some("New Uploader"),
+                30.0,
+                true,
+            )
+            .expect("second upsert works");
+        let all = queue.history_all().expect("all works");
+        assert_eq!(all.len(), 1);
+        let entry = &all[0];
+        assert_eq!(entry.id_hash, id_hash);
+        assert_eq!(entry.url, "https://example.com/video?again=1");
+        assert_eq!(entry.title, "New Video");
+        assert_eq!(entry.thumbnail_url.as_deref(), Some("http://new-thumb"));
+        assert_eq!(entry.uploader.as_deref(), Some("New Uploader"));
+    }
+
+    #[test]
+    fn history_single_copy_keyed_by_video_id_hash() {
+        let queue = queue();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLabc&t=30s";
+        let id_hash = media_model::video_id_hash(url);
+        let cleaned_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let cleaned_hash = media_model::video_id_hash(cleaned_url);
+        assert_eq!(id_hash, cleaned_hash);
+        queue
+            .history_upsert(&id_hash, url, "Video", None, None, 10.0, true)
+            .expect("first upsert works");
+        queue
+            .history_upsert(&cleaned_hash, cleaned_url, "Video", None, None, 20.0, true)
+            .expect("second upsert works");
+        let all = queue.history_all().expect("all works");
+        assert_eq!(all.len(), 1);
+    }
+
+    #[test]
+    fn history_remove_deletes_one_entry() {
+        let queue = queue();
+        queue
+            .history_upsert("hash_a", "https://example.com/a", "Video A", None, None, 10.0, true)
+            .expect("upsert a works");
+        queue
+            .history_upsert("hash_b", "https://example.com/b", "Video B", None, None, 20.0, true)
+            .expect("upsert b works");
+        assert!(queue.history_remove("hash_a").expect("remove works"));
+        assert!(!queue.history_remove("hash_a").expect("remove missing works"));
+        let all = queue.history_all().expect("all works");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id_hash, "hash_b");
+    }
+
+    #[test]
+    fn history_add_to_playlist_migrates_metadata_without_sources() {
+        let queue = queue();
+        let playlist = queue.create_playlist("Later").expect("playlist created");
+        let id_hash = "test_hash_playlist";
+        queue
+            .history_upsert(
+                id_hash,
+                "https://example.com/video",
+                "Test Video",
+                Some("http://thumb"),
+                Some("Uploader"),
+                42.5,
+                true,
+            )
+            .expect("history saved");
+        let saved_at =
+            queue.history_get(id_hash).expect("get works").expect("entry exists").saved_at;
+        let inserted = queue
+            .history_add_to_playlist(id_hash, &playlist.id)
+            .expect("add works")
+            .expect("found");
+        assert_eq!(inserted.url, "https://example.com/video");
+        assert_eq!(inserted.title, "Test Video");
+        assert_eq!(inserted.uploader.as_deref(), Some("Uploader"));
+        assert_eq!(inserted.thumbnail_url.as_deref(), Some("http://thumb"));
+        assert_eq!(inserted.thumbnail_urls, vec!["http://thumb".to_string()]);
+        assert_eq!(inserted.id_hash, id_hash);
+        assert!(inserted.thumbnail.is_some());
+        assert_eq!(inserted.resolved_source, None);
+        assert_eq!(inserted.resolved_at, None);
+        assert_eq!(inserted.selected_video, None);
+        assert_eq!(inserted.selected_audio, None);
+        assert_eq!(inserted.selected_muxed, None);
+        let stored = queue.entries_for_playlist(&playlist.id).expect("entries read");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].resolved_source, None);
+        assert_eq!(stored[0].resolved_at, None);
+        assert_eq!(stored[0].selected_video, None);
+        assert_eq!(stored[0].selected_audio, None);
+        assert_eq!(stored[0].selected_muxed, None);
+        let history = queue.history_get(id_hash).expect("get works").expect("entry exists");
+        assert_eq!(history.saved_at, saved_at);
     }
 
     #[test]
     fn history_all_returns_most_recent_first() {
         let queue = queue();
         queue
-            .history_upsert("hash_a", "https://example.com/a", "Video A", None, None, 10.0)
+            .history_upsert("hash_a", "https://example.com/a", "Video A", None, None, 10.0, true)
             .expect("upsert a works");
         queue
-            .history_upsert("hash_b", "https://example.com/b", "Video B", None, None, 20.0)
+            .history_upsert("hash_b", "https://example.com/b", "Video B", None, None, 20.0, true)
             .expect("upsert b works");
         queue
-            .history_upsert("hash_c", "https://example.com/c", "Video C", None, None, 30.0)
+            .history_upsert("hash_c", "https://example.com/c", "Video C", None, None, 30.0, true)
             .expect("upsert c works");
         let all = queue.history_all().expect("all works");
         assert_eq!(all.len(), 3);

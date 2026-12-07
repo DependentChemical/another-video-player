@@ -195,6 +195,9 @@ export component MainWindow inherits Window {
     callback pending-append-playlist(string);
     callback pending-append-playlist-new();
     callback history-item-selected(string);
+    callback history-remove-entry(string);
+    callback history-add-to-playlist(string, string);
+    callback history-add-to-new-playlist(string);
     callback outside-clicked();
 
     // --------------------------------------------------------- internals --
@@ -318,6 +321,10 @@ export component MainWindow inherits Window {
 
     public function blur-url() {
         top-bar.blur-url();
+    }
+
+    public function url-bar-contains(x: length, y: length) -> bool {
+        return top-bar.url-bar-contains(x, y);
     }
 
     // Control bar
@@ -473,8 +480,12 @@ export component MainWindow inherits Window {
         width: parent.width;
         height: parent.height;
         items: root.history-items;
+        playlists: root.playlist-items;
         open <=> root.history-open;
         item-selected(url) => { root.history-item-selected(url); }
+        history-remove-entry(id-hash) => { root.history-remove-entry(id-hash); }
+        history-add-to-playlist(id-hash, playlist) => { root.history-add-to-playlist(id-hash, playlist); }
+        history-add-to-new-playlist(id-hash) => { root.history-add-to-new-playlist(id-hash); }
         dismissed => { root.history-open = false; }
     }
 
