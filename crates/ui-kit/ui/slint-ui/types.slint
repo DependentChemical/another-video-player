@@ -46,6 +46,14 @@ export struct HistoryItem {
     title: string,
     uploader: string,
     url: string,
+    /// The recency group this entry belongs to.
+    group: string,
+    /// Whether a group header is rendered above this entry.
+    show-header: bool,
+    /// Whether the last-viewed date is rendered at the bottom.
+    show-date: bool,
+    /// The last-viewed date, formatted for display.
+    date-label: string,
 }
 
 /// One playlist in the playlist list and every playlist picker.

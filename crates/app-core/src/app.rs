@@ -4693,9 +4693,7 @@ fn build_resolver(
         .unwrap_or_else(|| vec![Service::YouTube, Service::Twitch, Service::Eporner]);
     for service in services {
         let path = web_session::cookie_file(cookies, service);
-        if web_session::cookie::signed_in_file(service, &path) {
-            resolver = resolver.with_cookies(service, path);
-        } else if path.is_file() {
+        if web_session::cookie::signed_in_file(service, &path) || path.is_file() {
             resolver = resolver.with_cookies(service, path);
         }
     }

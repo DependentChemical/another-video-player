@@ -337,6 +337,96 @@ pub struct HistoryListEntry {
     pub uploader: String,
     /// The URL the media can be resolved from again.
     pub url: String,
+    /// Unix timestamp when this history entry was last viewed.
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryGroup {
+    Today,
+    Yesterday,
+    ThisWeek,
+    ThisMonth,
+    LastSixMonths,
+    LastYear,
+    Older,
+}
+
+impl HistoryGroup {
+    fn label(self) -> &'static str {
+        match self {
+            HistoryGroup::Today => "Today",
+            HistoryGroup::Yesterday => "Yesterday",
+            HistoryGroup::ThisWeek => "This Week",
+            HistoryGroup::ThisMonth => "This Month",
+            HistoryGroup::LastSixMonths => "Last Six Months",
+            HistoryGroup::LastYear => "Last Year",
+            HistoryGroup::Older => "Older",
+        }
+    }
+
+    fn shows_last_viewed(self) -> bool {
+        matches!(
+            self,
+            HistoryGroup::Today
+                | HistoryGroup::Yesterday
+                | HistoryGroup::ThisWeek
+                | HistoryGroup::ThisMonth
+        )
+    }
+}
+
+fn history_local_time(updated_at: i64) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::TimeZone;
+
+    chrono::Local.timestamp_opt(updated_at, 0).single()
+}
+
+fn history_group(updated_at: i64, now: chrono::DateTime<chrono::Local>) -> HistoryGroup {
+    use chrono::{Datelike, Days, Months};
+
+    let Some(entry_time) = history_local_time(updated_at) else {
+        return HistoryGroup::Older;
+    };
+    let entry_date = entry_time.date_naive();
+    let today = now.date_naive();
+    let yesterday = today.checked_sub_days(Days::new(1)).unwrap_or(today);
+    let week_start = today
+        .checked_sub_days(Days::new(u64::from(today.weekday().num_days_from_monday())))
+        .unwrap_or(today);
+    let month_start =
+        chrono::NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+    let six_months_ago = today.checked_sub_months(Months::new(6)).unwrap_or(today);
+    let year_ago = today.checked_sub_months(Months::new(12)).unwrap_or(today);
+
+    if entry_date == today {
+        HistoryGroup::Today
+    } else if entry_date == yesterday {
+        HistoryGroup::Yesterday
+    } else if entry_date >= week_start {
+        HistoryGroup::ThisWeek
+    } else if entry_date >= month_start {
+        HistoryGroup::ThisMonth
+    } else if entry_date >= six_months_ago {
+        HistoryGroup::LastSixMonths
+    } else if entry_date >= year_ago {
+        HistoryGroup::LastYear
+    } else {
+        HistoryGroup::Older
+    }
+}
+
+fn history_last_viewed_label(updated_at: i64) -> String {
+    use chrono::Datelike;
+
+    let Some(entry_time) = history_local_time(updated_at) else {
+        return String::new();
+    };
+    let date = entry_time.date_naive();
+    let weekday = date.format("%A").to_string();
+    let month = date.format("%B").to_string();
+    let day = date.day();
+    format!("{weekday}, {day} {month}")
 }
 
 /// The player window.
@@ -497,9 +587,14 @@ impl PlayerUi {
         self.window.get_url().to_string()
     }
 
-    /// Removes focus from the URL bar so it shows its placeholder when empty.
+    /// Removes focus from the URL bar.
     pub fn blur_url(&self) {
         self.window.invoke_blur_url();
+    }
+
+    /// Whether a window-coordinate point lies inside the URL field.
+    pub fn url_bar_contains(&self, x: f32, y: f32) -> bool {
+        self.window.invoke_url_bar_contains(x, y)
     }
 
     /// The title of the media that is playing.
@@ -840,6 +935,11 @@ impl PlayerUi {
         self.window.set_pending_open(false);
     }
 
+    /// Closes the queue or playlist dialog.
+    pub fn close_queue(&self) {
+        self.window.set_queue_open(false);
+    }
+
     /// Shows a playlist in a list over the video.
     ///
     /// When `browsed_playlist_id` is empty, this shows the active playlist.
@@ -915,14 +1015,26 @@ impl PlayerUi {
 
     /// Shows the playback history in a list over the video.
     pub fn show_history(&self, entries: &[HistoryListEntry]) {
-        let items: Vec<HistoryItem> = entries
-            .iter()
-            .map(|entry| HistoryItem {
+        let now = chrono::Local::now();
+        let mut previous_group: Option<HistoryGroup> = None;
+        let mut items = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let group = history_group(entry.updated_at, now);
+            let show_header = previous_group != Some(group);
+            let show_date = group.shows_last_viewed();
+            let date_label =
+                if show_date { history_last_viewed_label(entry.updated_at) } else { String::new() };
+            items.push(HistoryItem {
                 title: display_title(&entry.title).as_ref().into(),
                 uploader: entry.uploader.as_str().into(),
                 url: entry.url.as_str().into(),
-            })
-            .collect();
+                group: group.label().into(),
+                show_header,
+                show_date,
+                date_label: date_label.into(),
+            });
+            previous_group = Some(group);
+        }
         self.window.set_history_items(slint::ModelRc::new(slint::VecModel::from(items)));
         self.window.set_history_open(true);
     }
@@ -1381,6 +1493,47 @@ mod tests {
 
     use super::*;
 
+    fn local_datetime(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+    ) -> chrono::DateTime<chrono::Local> {
+        use chrono::TimeZone;
+
+        chrono::Local
+            .with_ymd_and_hms(year, month, day, hour, 0, 0)
+            .single()
+            .expect("test timestamp is valid")
+    }
+
+    #[test]
+    fn history_entries_are_grouped_by_recency() {
+        use chrono::Datelike;
+
+        let now = local_datetime(2026, 11, 12, 12);
+        assert_eq!(now.weekday(), chrono::Weekday::Thu);
+
+        let at = |year, month, day| local_datetime(year, month, day, 10).timestamp();
+
+        assert_eq!(history_group(at(2026, 11, 12), now), HistoryGroup::Today);
+        assert_eq!(history_group(at(2026, 11, 11), now), HistoryGroup::Yesterday);
+        assert_eq!(history_group(at(2026, 11, 9), now), HistoryGroup::ThisWeek);
+        assert_eq!(history_group(at(2026, 11, 4), now), HistoryGroup::ThisMonth);
+        assert_eq!(history_group(at(2026, 8, 1), now), HistoryGroup::LastSixMonths);
+        assert_eq!(history_group(at(2026, 1, 15), now), HistoryGroup::LastYear);
+        assert_eq!(history_group(at(2024, 11, 12), now), HistoryGroup::Older);
+    }
+
+    #[test]
+    fn history_last_viewed_date_is_formatted_without_padding() {
+        use chrono::Datelike;
+
+        let viewed = local_datetime(2023, 11, 2, 12);
+        assert_eq!(viewed.weekday(), chrono::Weekday::Thu);
+        assert_eq!(history_last_viewed_label(viewed.timestamp()), "Thursday, 2 November");
+    }
+
     #[test]
     fn test_media_metadata_setters() {
         let ui = PlayerUi::new().expect("UI window should initialize");
@@ -1406,13 +1559,33 @@ mod tests {
         assert_eq!(ui.window().get_queue_items().row_count(), 1);
         assert_eq!(ui.window().get_queue_items().row_data(0).expect("the row exists").id, 1);
 
-        ui.show_history(&[HistoryListEntry {
-            title: "First".to_string(),
-            uploader: "Uploader".to_string(),
-            url: "https://example.com/video".to_string(),
-        }]);
+        let viewed_at = chrono::Local::now().timestamp();
+        ui.show_history(&[
+            HistoryListEntry {
+                title: "First".to_string(),
+                uploader: "Uploader".to_string(),
+                url: "https://example.com/video".to_string(),
+                updated_at: viewed_at,
+            },
+            HistoryListEntry {
+                title: "Second".to_string(),
+                uploader: "Uploader".to_string(),
+                url: "https://example.com/video-2".to_string(),
+                updated_at: viewed_at - 1,
+            },
+        ]);
         assert!(ui.window().get_history_open());
-        assert_eq!(ui.window().get_history_items().row_count(), 1);
+        let history_items = ui.window().get_history_items();
+        assert_eq!(history_items.row_count(), 2);
+        let first_history = history_items.row_data(0).expect("the first history row exists");
+        let second_history = history_items.row_data(1).expect("the second history row exists");
+        assert_eq!(first_history.group, "Today");
+        assert!(first_history.show_header);
+        assert!(first_history.show_date);
+        assert!(!first_history.date_label.is_empty());
+        assert_eq!(second_history.group, first_history.group);
+        assert!(!second_history.show_header);
+        assert!(second_history.show_date);
 
         // The host clears the URL entry once it has been processed.
         ui.set_url("https://example.com/video");
@@ -1468,6 +1641,9 @@ mod tests {
         assert_eq!(ui.window().get_queue_title(), "Queue [Mix]");
         assert!(ui.window().get_queue_in_playlist());
         assert_eq!(ui.window().get_playlist_items().row_count(), 2);
+
+        ui.close_queue();
+        assert!(!ui.window().get_queue_open());
 
         ui.show_duplicate_playlist("Mix");
         assert!(ui.window().get_create_playlist_open());

@@ -320,6 +320,10 @@ export component MainWindow inherits Window {
         top-bar.blur-url();
     }
 
+    public function url-bar-contains(x: length, y: length) -> bool {
+        return top-bar.url-bar-contains(x, y);
+    }
+
     // Control bar
     PlayerControls {
         x: 0;

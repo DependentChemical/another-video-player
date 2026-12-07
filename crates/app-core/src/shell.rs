@@ -153,6 +153,7 @@ impl Shell {
             let app_for_close = Arc::clone(&app);
             let last_pointer_activity = Rc::clone(&last_pointer_activity);
             let mut window_icon = Some(icon);
+            let cursor_pos = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
             window.on_winit_window_event(move |slint_window, event| {
                 if let Some(icon) = window_icon.take() {
                     let applied = slint_window.with_winit_window(|native_window| {
@@ -192,6 +193,23 @@ impl Shell {
                         last_pointer_activity.set(Instant::now());
                         EventResult::Propagate
                     }
+                    winit::event::WindowEvent::CursorMoved { position, .. } => {
+                        cursor_pos.set((position.x, position.y));
+                        EventResult::Propagate
+                    }
+                    winit::event::WindowEvent::MouseInput { state, .. }
+                        if *state == winit::event::ElementState::Pressed =>
+                    {
+                        let (x, y) = cursor_pos.get();
+                        let scale = slint_window.scale_factor() as f64;
+                        let scale = if scale > 0.0 { scale } else { 1.0 };
+                        let inside =
+                            ui_for_events.url_bar_contains((x / scale) as f32, (y / scale) as f32);
+                        if !inside {
+                            ui_for_events.blur_url();
+                        }
+                        EventResult::Propagate
+                    }
                     winit::event::WindowEvent::Focused(false) => {
                         // The window lost the focus, so the URL bar is not
                         // the place the user works in any more.
@@ -217,7 +235,7 @@ impl Shell {
         {
             let ui_for_outside = Rc::clone(&ui);
             ui.on_outside_clicked(move || {
-                release_empty_url_bar(&ui_for_outside);
+                ui_for_outside.blur_url();
             });
         }
         {
@@ -568,6 +586,7 @@ impl Shell {
                         title: entry.title,
                         uploader: entry.uploader.unwrap_or_else(|| entry.url.clone()),
                         url: entry.url,
+                        updated_at: entry.updated_at,
                     })
                     .collect();
                 ui_for_history.show_history(&entries);
@@ -584,7 +603,7 @@ impl Shell {
                     if app.play_playlist_entry(playlist_id.as_str(), id as i64) {
                         *browsed.borrow_mut() = None;
                         loading.borrow_mut().resolve_started();
-                        show_active_queue(&app, &ui_for_queue);
+                        ui_for_queue.close_queue();
                     }
                 } else if app.play_queue_entry(id as i64) {
                     loading.borrow_mut().resolve_started();
@@ -612,7 +631,7 @@ impl Shell {
                     if app.refresh_playlist_entry_sources(playlist_id.as_str(), id as i64) {
                         loading.borrow_mut().resolve_started();
                         *browsed.borrow_mut() = None;
-                        show_active_queue(&app, &ui_for_queue);
+                        ui_for_queue.close_queue();
                     }
                     return;
                 }
@@ -693,7 +712,7 @@ impl Shell {
                 if app.play_playlist(playlist_id.as_str()) {
                     *browsed.borrow_mut() = None;
                     loading.borrow_mut().resolve_started();
-                    show_active_queue(&app, &ui_for_queue);
+                    ui_for_queue.close_queue();
                 } else {
                     show_browsed_playlist(&app, &ui_for_queue, &browsed, playlist_id.as_str());
                 }
@@ -1298,7 +1317,7 @@ fn playlist_action(
                 ui.hide_pending();
                 loading.borrow_mut().resolve_started();
                 *browsed.borrow_mut() = None;
-                show_active_queue(app, ui);
+                ui.close_queue();
             } else {
                 ui.show_toast("The playlist could not be played");
             }

@@ -1,7 +1,7 @@
 [package]
 name = "ui-kit"
 description = "Slint component library for the Flatline player shell."
-version = "0.4.92"
+version = "0.4.93"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 slint = { workspace = true }
 arboard = "3"
+chrono = "0.4"
 
 [build-dependencies]
 slint-build = { workspace = true }

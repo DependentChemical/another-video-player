@@ -263,7 +263,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-core"
-version = "0.4.104"
+version = "0.4.105"
 dependencies = [
  "app-logging",
  "image",
@@ -8234,9 +8234,10 @@ dependencies = [
 
 [[package]]
 name = "ui-kit"
-version = "0.4.92"
+version = "0.4.93"
 dependencies = [
  "arboard",
+ "chrono",
  "slint",
  "slint-build",
  "ttf-parser",

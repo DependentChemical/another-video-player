@@ -70,48 +70,69 @@ export component HistoryDialog inherits Rectangle {
                     spacing: 4px;
                     padding-right: 12px;
 
-                    for item in root.items: Rectangle {
-                        border-radius: 8px;
-                        background: touch.has-hover ? Theme.elevated : transparent;
+                    for item in root.items: VerticalLayout {
+                        spacing: 4px;
 
-                        HorizontalLayout {
-                            padding: 8px;
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            alignment: start;
-                            cross-axis-alignment: start;
-
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                spacing: 2px;
-                                alignment: start;
-
-                                Text {
-                                    text: item.title;
-                                    color: Theme.fg;
-                                    font-size: 13px;
-                                    wrap: word-wrap;
-                                    min-width: 0px;
-                                    vertical-alignment: center;
-                                }
-
-                                Text {
-                                    text: item.uploader;
-                                    color: Theme.muted;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                    max-lines: 1;
-                                    overflow: clip;
-                                    vertical-alignment: center;
-                                }
-                            }
+                        if item.show-header: Text {
+                            text: item.group;
+                            color: Theme.accent;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
                         }
 
-                        touch := TouchArea {
-                            clicked => {
-                                root.open = false;
-                                root.item-selected(item.url);
+                        Rectangle {
+                            border-radius: 8px;
+                            background: touch.has-hover ? Theme.elevated : transparent;
+
+                            HorizontalLayout {
+                                padding: 8px;
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                alignment: start;
+                                cross-axis-alignment: start;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 2px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: item.title;
+                                        color: Theme.fg;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                        min-width: 0px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: item.uploader;
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        max-lines: 1;
+                                        overflow: clip;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if item.show-date: Text {
+                                        text: item.date-label;
+                                        color: Theme.muted;
+                                        font-size: 11px;
+                                        wrap: no-wrap;
+                                        overflow: clip;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            touch := TouchArea {
+                                clicked => {
+                                    root.open = false;
+                                    root.item-selected(item.url);
+                                }
                             }
                         }
                     }
