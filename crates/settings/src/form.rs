@@ -50,13 +50,15 @@ pub fn add_spawnable_entry_in_file(
     let container_pointer = list_pointer.strip_suffix("/main-list").unwrap_or(list_pointer);
     let template_pointer = join_pointer(&join_pointer(container_pointer, "spawnable"), "id-value");
     let schema = parse_document(schema_json).unwrap_or_else(|| Value::Object(Map::new()));
-    let template = get_pointer(&schema, &template_pointer)
-        .cloned()
+    let rendered_user = serde_json::to_string(&document).unwrap_or_else(|_| "{}".to_string());
+    let rendered_rows = render_form(schema_json, Some(rendered_user.as_str()));
+    let template = rendered_rows
+        .iter()
+        .find(|row| row.kind == SettingsRowKind::Spawnable.as_str() && row.id == list_pointer)
+        .map(|row| row.spawnable_template.clone())
+        .or_else(|| get_pointer(&schema, &template_pointer).cloned())
         .unwrap_or_else(|| Value::Object(Map::new()));
-    let mut template = match materialize_spawnable_template(template) {
-        Value::Object(map) => Value::Object(map),
-        _ => Value::Object(Map::new()),
-    };
+    let mut template = materialize_spawnable_template(template);
 
     let existing_keys: Vec<String> = get_pointer(&document, list_pointer)
         .and_then(Value::as_object)
@@ -69,7 +71,9 @@ pub fn add_spawnable_entry_in_file(
         key = format!("{key_prefix}{counter}");
     }
 
-    if let Some(obj) = template.as_object_mut()
+    let template_is_leaf = template.as_object().is_some_and(|obj| leaf_type(obj).is_some());
+    if !template_is_leaf
+        && let Some(obj) = template.as_object_mut()
         && obj.contains_key("display-name")
     {
         match obj.get_mut("display-name") {
@@ -93,7 +97,10 @@ pub fn add_spawnable_entry_in_file(
 /// Converts canonical per-field `spawnable` schemas into the actual shape
 /// an existing per-site entry uses. Raw template fields are cloned.
 fn materialize_spawnable_template(template: Value) -> Value {
-    let Some(obj) = template.as_object() else { return Value::Object(Map::new()) };
+    let Some(obj) = template.as_object() else { return template };
+    if leaf_type(obj).is_some() {
+        return template;
+    }
     let mut out = Map::new();
     for (field, field_template) in obj {
         match field.as_str() {
@@ -244,6 +251,8 @@ pub struct SettingsRow {
     pub removable: bool,
     /// Whether a spawnable container accepts new entries.
     pub can_add: bool,
+    /// `spawnable/id-value` template for new entries, for spawnable rows.
+    pub spawnable_template: Value,
     /// Key inside the `main-list`, for entry rows.
     pub key: String,
     /// JSON pointer to the `main-list`, for spawnable and entry rows.
@@ -549,6 +558,10 @@ fn render_spawnable(
     }
 
     let list_pointer = join_pointer(pointer, "main-list");
+    let template = schema_node
+        .get("spawnable")
+        .and_then(|spawnable| spawnable.get("id-value"))
+        .or_else(|| value_node.and_then(|v| v.get("spawnable")).and_then(|s| s.get("id-value")));
     rows.push(SettingsRow {
         id: list_pointer.clone(),
         kind: SettingsRowKind::Spawnable.as_str().to_string(),
@@ -556,16 +569,13 @@ fn render_spawnable(
         description,
         depth,
         can_add: true,
+        spawnable_template: template.cloned().unwrap_or_else(|| Value::Object(Map::new())),
         container_path: list_pointer.clone(),
         ..SettingsRow::default()
     });
 
     let schema_list = schema_node.get("main-list").and_then(Value::as_object);
     let value_list = value_node.and_then(|value| value.get("main-list")).and_then(Value::as_object);
-    let template = schema_node
-        .get("spawnable")
-        .and_then(|spawnable| spawnable.get("id-value"))
-        .or_else(|| value_node.and_then(|v| v.get("spawnable")).and_then(|s| s.get("id-value")));
 
     let mut keys: Vec<String> = Vec::new();
     if let Some(schema_list) = schema_list {
@@ -629,6 +639,24 @@ fn render_spawnable_entry(
     let value_obj = value_entry.and_then(Value::as_object);
     let template_obj = template.and_then(Value::as_object);
 
+    let scalar_template = match template {
+        Some(Value::Bool(_)) | Some(Value::Number(_)) | Some(Value::String(_)) => template.cloned(),
+        Some(Value::Object(obj)) if leaf_type(obj).is_some() => template.cloned(),
+        _ if value_obj.is_none()
+            && matches!(
+                value_entry,
+                Some(Value::Bool(_) | Value::Number(_) | Value::String(_))
+            ) =>
+        {
+            value_entry.cloned()
+        }
+        _ => None,
+    };
+    if let Some(scalar_schema) = scalar_template {
+        render_at(key, &scalar_schema, value_entry, pointer, depth + 1, rows);
+        return;
+    }
+
     let mut field_keys: Vec<String> = Vec::new();
     for source in [template_obj, schema_obj, value_obj].into_iter().flatten() {
         for field in source.keys() {
@@ -658,9 +686,11 @@ fn render_spawnable_entry(
     }
 
     for field in ordered {
-        let schema_child = schema_obj
-            .and_then(|o| o.get(&field))
-            .or_else(|| template_obj.and_then(|o| o.get(&field)));
+        let schema_child_owned = merge_template_schema(
+            template_obj.and_then(|o| o.get(&field)),
+            schema_obj.and_then(|o| o.get(&field)),
+        );
+        let schema_child = schema_child_owned.as_ref();
         let value_child = value_obj.and_then(|o| o.get(&field));
         let child_pointer = join_pointer(pointer, &field);
         match field.as_str() {
@@ -756,6 +786,35 @@ fn render_spawnable_entry(
                 }
             }
         }
+    }
+}
+
+/// Overlays `actual` schema onto `template`, recursing into object fields.
+fn merge_template_schema(template: Option<&Value>, actual: Option<&Value>) -> Option<Value> {
+    match (template, actual) {
+        (None, None) => None,
+        (Some(template), None) => Some(template.clone()),
+        (None, Some(actual)) => Some(actual.clone()),
+        (Some(template), Some(actual)) => {
+            Some(merge_schema_values(template.clone(), actual.clone()))
+        }
+    }
+}
+
+fn merge_schema_values(mut template: Value, actual: Value) -> Value {
+    match (&mut template, actual) {
+        (Value::Object(template_map), Value::Object(actual_map)) => {
+            for (key, actual_value) in actual_map {
+                if let Some(template_value) = template_map.get_mut(&key) {
+                    let existing = std::mem::replace(template_value, Value::Null);
+                    *template_value = merge_schema_values(existing, actual_value);
+                } else {
+                    template_map.insert(key, actual_value);
+                }
+            }
+            template
+        }
+        (_, actual) => actual,
     }
 }
 
@@ -1225,6 +1284,79 @@ mod tests {
     }
 
     #[test]
+    fn add_spawnable_entry_finds_nested_spawnable_templates() {
+        let dir =
+            std::env::temp_dir().join(format!("flatline-form-nested-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("settings.json");
+        let schema = r#"{
+            "Custom": {
+                "spawnable": {"id-value": {
+                    "profile": {
+                        "labels": {
+                            "spawnable": {"id-value": {"name": {"type":"string","value":"","default":""}}},
+                            "main-list": {}
+                        }
+                    }
+                }},
+                "main-list": {"X": {"profile": {}}}
+            }
+        }"#;
+        // Seed the user document from the schema, then add inside X.
+        let mut document = parse_document(schema).expect("schema");
+        document["Custom"]["main-list"]["X"]["profile"]["labels"] = serde_json::json!({});
+        std::fs::write(&path, serde_json::to_string_pretty(&document).expect("serialize"))
+            .expect("write");
+
+        let nested_list = "/Custom/main-list/X/profile/labels/main-list";
+        let key =
+            add_spawnable_entry_in_file(&path, schema, nested_list, "New").expect("nested add");
+        let doc = parse_document(&std::fs::read_to_string(&path).expect("read")).expect("parses");
+        let entry = get_pointer(&doc, &join_pointer(nested_list, &key)).expect("nested entry");
+        assert!(entry.get("name").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_spawnable_entry_materializes_scalar_and_canonical_id_value_templates() {
+        let dir =
+            std::env::temp_dir().join(format!("flatline-form-scalar-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+
+        let scalar_path = dir.join("scalar.json");
+        let scalar_schema = r#"{"Tags":{"spawnable":{"id-value":""},"main-list":{}}}"#;
+        let key =
+            add_spawnable_entry_in_file(&scalar_path, scalar_schema, "/Tags/main-list", "New")
+                .expect("scalar add");
+        let doc =
+            parse_document(&std::fs::read_to_string(&scalar_path).expect("read")).expect("parses");
+        assert_eq!(
+            get_pointer(&doc, &join_pointer("/Tags/main-list", &key)),
+            Some(&Value::String(String::new()))
+        );
+
+        let canonical_path = dir.join("canonical.json");
+        let canonical_schema = r#"{"Flags":{"spawnable":{"id-value":{"type":"boolean","value":true,"default":false}},"main-list":{}}}"#;
+        let key = add_spawnable_entry_in_file(
+            &canonical_path,
+            canonical_schema,
+            "/Flags/main-list",
+            "New",
+        )
+        .expect("canonical add");
+        let doc = parse_document(&std::fs::read_to_string(&canonical_path).expect("read"))
+            .expect("parses");
+        let entry = get_pointer(&doc, &join_pointer("/Flags/main-list", &key)).expect("entry");
+        assert_eq!(entry.get("type"), Some(&Value::String("boolean".to_string())));
+        assert_eq!(entry.get("value"), Some(&Value::Bool(true)));
+        assert_eq!(entry.get("default"), Some(&Value::Bool(false)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn add_and_remove_spawnable_entries() {
         let dir = std::env::temp_dir().join(format!("flatline-form-spawn-{}", std::process::id()));
         let path = dir.join("settings.json");
@@ -1247,6 +1379,74 @@ mod tests {
         assert!(get_pointer(&doc, &join_pointer(list, &key)).is_none());
         assert!(get_pointer(&doc, &join_pointer(list, &key2)).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scalar_spawnable_id_value_renders_one_generated_control_per_entry() {
+        let schema = r#"{
+            "Tags": {
+                "spawnable": {"id-value": {"type":"string","value":"","default":""}},
+                "main-list": {"A": "hello", "B": "world"}
+            }
+        }"#;
+        let rows = render_form(schema, None);
+        assert!(
+            rows.iter()
+                .any(|row| row.id == "/Tags/main-list/A/value" || row.id == "/Tags/main-list/A")
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.id == "/Tags/main-list/B/value" || row.id == "/Tags/main-list/B")
+        );
+    }
+
+    #[test]
+    fn nested_custom_spawnable_fields_render_recursively() {
+        let schema = r#"{
+            "Custom": {
+                "spawnable": {"id-value": {
+                    "profile": {
+                        "display-name": "Profile",
+                        "enabled": {"type":"boolean","value":true,"default":false},
+                        "labels": {
+                            "spawnable": {"id-value": {"name": {"type":"string","value":"","default":""}}},
+                            "main-list": {}
+                        }
+                    }
+                }},
+                "main-list": {"X": {"profile": {}}}
+            }
+        }"#;
+        let rows = render_form(schema, None);
+        assert!(
+            rows.iter().any(|row| row.id == "/Custom/main-list/X/profile/enabled/value"
+                && row.kind == "boolean")
+        );
+        assert!(rows.iter().any(|row| row.id == "/Custom/main-list/X/profile/labels/main-list"));
+    }
+
+    #[test]
+    fn any_spawnable_container_with_id_value_renders_generated_controls() {
+        let schema = r#"{
+            "Custom": {
+                "display-name": "Custom",
+                "spawnable": {"id-value": {
+                    "enabled": {"type":"boolean","value":true,"default":false,"display-name":"Enabled"},
+                    "count": {"type":"integer","value":2,"default":1,"minimum":1,"maximum":4}
+                }},
+                "main-list": {"X": {}}
+            }
+        }"#;
+        let rows = render_form(schema, None);
+        assert!(rows.iter().any(|row| row.kind == "spawnable" && row.id == "/Custom/main-list"));
+        assert!(
+            rows.iter()
+                .any(|row| row.id == "/Custom/main-list/X/enabled/value" && row.kind == "boolean")
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.id == "/Custom/main-list/X/count/value" && row.kind == "integer")
+        );
     }
 
     #[test]

@@ -263,7 +263,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-core"
-version = "0.4.109"
+version = "0.4.110"
 dependencies = [
  "app-logging",
  "image",
@@ -6701,7 +6701,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.4.83"
+version = "0.4.84"
 dependencies = [
  "media-model",
  "regex",
