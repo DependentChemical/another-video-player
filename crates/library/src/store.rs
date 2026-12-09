@@ -1784,40 +1784,8 @@ impl Queue {
             .with_connection(|connection| {
                 let source = active_table(connection)?;
                 let target = playlist_table_in(connection, playlist_id)?;
-                if source == target {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-                let transaction = connection.unchecked_transaction()?;
-                let entry = transaction
-                    .query_row(
-                        &format!("SELECT {COLUMNS} FROM {source} WHERE id = ?1"),
-                        params![entry_id],
-                        entry_from_row,
-                    )
-                    .optional()?;
-                let Some(mut entry) = entry else {
-                    return Ok((source, target, None));
-                };
-                let count: i64 = transaction.query_row(
-                    &format!("SELECT COUNT(*) FROM {target}"),
-                    [],
-                    |row| row.get(0),
-                )?;
-                let position: i64 = transaction.query_row(
-                    &format!("SELECT COALESCE(MAX(position), -1) + 1 FROM {target}"),
-                    [],
-                    |row| row.get(0),
-                )?;
-                entry.thumbnail = normalize_thumbnail_ref(entry.thumbnail.as_deref(), &entry.url)
-                    .or_else(|| Some(default_thumbnail_id(&entry.url)));
-                let copy = QueueEntry { id: 0, position, current: count == 0, ..entry.clone() };
-                insert_entry(&transaction, &target, &copy)?;
-                touch_current(&transaction, &target)?;
-                transaction
-                    .execute(&format!("DELETE FROM {source} WHERE id = ?1"), params![entry_id])?;
-                touch_current(&transaction, &source)?;
-                transaction.commit()?;
-                Ok((source, target, Some(entry)))
+                let entry = move_entry_between_tables(connection, &source, &target, entry_id)?;
+                Ok((source, target, entry))
             })
             .map_err(Error::from);
         match result {
@@ -1841,6 +1809,57 @@ impl Queue {
             Err(error) => {
                 app_logging::error(format!(
                     "queue edit failed: op=move_entry_to_playlist playlist_id={playlist_id} target_id={entry_id} error={error}"
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    /// Moves one entry from one playlist into another playlist.
+    ///
+    /// Unlike [`Queue::move_entry_to_playlist`], neither playlist has to be
+    /// active: the source is named explicitly. This is what the playlist
+    /// dialog uses when the user browses a playlist that is not playing. The
+    /// copy is written before the original is removed and both happen in one
+    /// transaction, so a failure never leaves the video in both playlists or
+    /// in neither. The removed source entry is returned, or `None` when it was
+    /// already gone.
+    pub fn move_entry_between_playlists(
+        &self,
+        source_playlist_id: &str,
+        entry_id: i64,
+        target_playlist_id: &str,
+    ) -> Result<Option<QueueEntry>, Error> {
+        let result = self
+            .db
+            .with_connection(|connection| {
+                let source = table_for_playlist(connection, source_playlist_id)?;
+                let target = table_for_playlist(connection, target_playlist_id)?;
+                let entry = move_entry_between_tables(connection, &source, &target, entry_id)?;
+                Ok((source, target, entry))
+            })
+            .map_err(Error::from);
+        match result {
+            Ok((source, target, entry)) => {
+                if let Some(entry) = entry.as_ref() {
+                    log_queue_edit(
+                        "move_entry_between_playlists",
+                        &source,
+                        Some(entry),
+                        &format!(
+                            "target_table={target} source_playlist_id={source_playlist_id} target_playlist_id={target_playlist_id} target_id={entry_id}"
+                        ),
+                    );
+                } else {
+                    app_logging::warning(format!(
+                        "queue edit: op=move_entry_between_playlists source={source} target={target} source_playlist_id={source_playlist_id} target_playlist_id={target_playlist_id} target_id={entry_id} missing=true"
+                    ));
+                }
+                Ok(entry)
+            }
+            Err(error) => {
+                app_logging::error(format!(
+                    "queue edit failed: op=move_entry_between_playlists source_playlist_id={source_playlist_id} target_playlist_id={target_playlist_id} target_id={entry_id} error={error}"
                 ));
                 Err(error)
             }
@@ -2043,6 +2062,51 @@ fn insert_entry(connection: &Connection, table: &str, entry: &QueueEntry) -> rus
         ],
     )?;
     Ok(())
+}
+
+/// Moves one entry from `source` into `target` in a single transaction.
+///
+/// The entry keeps every stored detail and gets a small, valid thumbnail id,
+/// exactly like a copy. The copy is written before the original is removed and
+/// both happen in the same transaction, so a failure never leaves the video in
+/// both playlists or in neither. The removed source entry is returned, or
+/// `None` when it was already gone.
+fn move_entry_between_tables(
+    connection: &Connection,
+    source: &str,
+    target: &str,
+    entry_id: i64,
+) -> rusqlite::Result<Option<QueueEntry>> {
+    if source == target {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let transaction = connection.unchecked_transaction()?;
+    let entry = transaction
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM {source} WHERE id = ?1"),
+            params![entry_id],
+            entry_from_row,
+        )
+        .optional()?;
+    let Some(mut entry) = entry else {
+        return Ok(None);
+    };
+    let count: i64 =
+        transaction.query_row(&format!("SELECT COUNT(*) FROM {target}"), [], |row| row.get(0))?;
+    let position: i64 = transaction.query_row(
+        &format!("SELECT COALESCE(MAX(position), -1) + 1 FROM {target}"),
+        [],
+        |row| row.get(0),
+    )?;
+    entry.thumbnail = normalize_thumbnail_ref(entry.thumbnail.as_deref(), &entry.url)
+        .or_else(|| Some(default_thumbnail_id(&entry.url)));
+    let copy = QueueEntry { id: 0, position, current: count == 0, ..entry.clone() };
+    insert_entry(&transaction, target, &copy)?;
+    touch_current(&transaction, target)?;
+    transaction.execute(&format!("DELETE FROM {source} WHERE id = ?1"), params![entry_id])?;
+    touch_current(&transaction, source)?;
+    transaction.commit()?;
+    Ok(Some(entry))
 }
 
 /// The id the player currently points at, or `None` for the active queue.
@@ -3205,6 +3269,68 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].url, "https://example.com/a");
         assert!(entries[0].current);
+    }
+
+    #[test]
+    fn moving_between_two_user_playlists_moves_it_and_keeps_every_detail() {
+        let queue = queue();
+        let source = queue.create_playlist("Source").expect("create works");
+        queue.select_playlist(&source.id).expect("select works");
+        let keep = queue
+            .push("https://example.com/keep", "Keep", None, None, &[], None)
+            .expect("push works");
+        let moving = queue
+            .push(
+                "https://example.com/a",
+                "A",
+                Some("thumb_a"),
+                Some("http://thumb/a"),
+                &[],
+                Some("Uploader"),
+            )
+            .expect("push works");
+        queue.set_current(moving.id).expect("current works");
+        let target = queue.create_playlist("Target").expect("create works");
+
+        let moved = queue
+            .move_entry_between_playlists(&source.id, moving.id, &target.id)
+            .expect("move works")
+            .expect("the entry existed");
+
+        assert_eq!(moved.id, moving.id);
+        assert_eq!(moved.url, "https://example.com/a");
+        assert_eq!(moved.title, "A");
+        assert_eq!(moved.thumbnail.as_deref(), Some("thumb_a"));
+        assert_eq!(moved.uploader.as_deref(), Some("Uploader"));
+
+        let remaining = queue.entries_for_playlist(&source.id).expect("source reads");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, keep.id);
+
+        let moved_entries = queue.entries_for_playlist(&target.id).expect("target reads");
+        assert_eq!(moved_entries.len(), 1);
+        assert_eq!(moved_entries[0].url, "https://example.com/a");
+        assert!(moved_entries[0].current);
+
+        let info = queue
+            .playlists()
+            .expect("playlists read")
+            .into_iter()
+            .find(|playlist| playlist.id == target.id)
+            .expect("the target is listed");
+        assert_eq!(info.current_entry_id, Some(moved_entries[0].id));
+    }
+
+    #[test]
+    fn moving_between_the_same_playlist_is_rejected() {
+        let queue = queue();
+        let playlist = queue.create_playlist("Same").expect("create works");
+        queue.select_playlist(&playlist.id).expect("select works");
+        let entry =
+            queue.push("https://example.com/a", "A", None, None, &[], None).expect("push works");
+
+        assert!(queue.move_entry_between_playlists(&playlist.id, entry.id, &playlist.id).is_err());
+        assert_eq!(queue.entries_for_playlist(&playlist.id).expect("reads").len(), 1);
     }
 
     #[test]

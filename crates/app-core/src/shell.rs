@@ -1252,8 +1252,19 @@ fn show_browsed_playlist(
     );
 }
 
+/// Copies the id of the browsed playlist, releasing the borrow before it
+/// returns.
+///
+/// Callers must never hold a `browsed.borrow()` across code that writes the
+/// browsed playlist: `show_browsed_playlist` borrows it mutably, so an `if let
+/// Some(..) = browsed.borrow().clone()` would keep the read borrow alive for
+/// the whole branch and panic with `already borrowed`.
+fn browsed_playlist_id(browsed: &Rc<RefCell<Option<String>>>) -> Option<String> {
+    browsed.borrow().clone()
+}
+
 fn refresh_queue_dialog(app: &App, ui: &PlayerUi, browsed: &Rc<RefCell<Option<String>>>) {
-    if let Some(playlist_id) = browsed.borrow().clone() {
+    if let Some(playlist_id) = browsed_playlist_id(browsed) {
         show_browsed_playlist(app, ui, browsed, playlist_id.as_str());
     } else {
         show_active_queue(app, ui);
@@ -1318,7 +1329,7 @@ fn playlist_action(
 ) {
     match action {
         PlaylistIntent::AddEntry(entry_id) => {
-            let added = if let Some(source) = browsed.borrow().clone() {
+            let added = if let Some(source) = browsed_playlist_id(browsed) {
                 app.add_playlist_entry_to_playlist(&source, entry_id, playlist_id)
             } else {
                 app.add_entry_to_playlist(entry_id, playlist_id)
@@ -1339,7 +1350,7 @@ fn playlist_action(
             ui.set_playlists(&playlist_list(app));
         }
         PlaylistIntent::MoveEntry(entry_id) => {
-            let moved = if let Some(source) = browsed.borrow().clone() {
+            let moved = if let Some(source) = browsed_playlist_id(browsed) {
                 app.move_playlist_entry_to_playlist(&source, entry_id, playlist_id)
             } else {
                 app.move_entry_to_playlist(entry_id, playlist_id)
@@ -1804,10 +1815,23 @@ impl std::error::Error for Error {}
 #[cfg(test)]
 mod tests {
     use super::{
-        player_to_slider_volume, playlist_order, playlist_sort, requested_url,
+        browsed_playlist_id, player_to_slider_volume, playlist_order, playlist_sort, requested_url,
         slider_to_player_volume, slider_volume_changed, toggle_mute,
     };
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    #[test]
+    fn a_browsed_playlist_is_copied_before_it_is_refreshed() {
+        // Refreshing a browsed playlist reads its id and then writes it back.
+        // The read must not survive into the write, or the RefCell panics with
+        // `already borrowed` and the player dies right after the edit.
+        let browsed = Rc::new(RefCell::new(Some("playlist-a".to_string())));
+        if let Some(playlist_id) = browsed_playlist_id(&browsed) {
+            *browsed.borrow_mut() = Some(playlist_id);
+        }
+        assert_eq!(browsed.borrow().as_deref(), Some("playlist-a"));
+    }
 
     #[test]
     fn the_order_survives_the_way_from_the_interface_to_the_library() {

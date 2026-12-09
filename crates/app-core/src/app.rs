@@ -2747,25 +2747,18 @@ impl App {
             };
         }
 
-        let entries = match self.queue.entries_for_playlist(source_playlist_id) {
-            Ok(entries) => entries,
-            Err(error) => {
-                app_logging::error(format!(
-                    "the playlist could not be read: id={source_playlist_id} error={error}"
+        match self.queue.move_entry_between_playlists(source_playlist_id, entry_id, playlist_id) {
+            Ok(Some(entry)) => {
+                app_logging::notice(format!(
+                    "user moved a video to another playlist: entry_id={entry_id} url={} title=\"{}\" source_playlist_id={source_playlist_id} playlist_id={playlist_id}",
+                    entry.url, entry.title
                 ));
-                return None;
+                Some(QueueRemoval { removed: true, advanced: false })
             }
-        };
-        let entry = entries.into_iter().find(|entry| entry.id == entry_id)?;
-        if self.queue.push_entry_to_playlist(playlist_id, &entry).is_err() {
-            return None;
-        }
-        match self.queue.remove_entry_from_playlist(source_playlist_id, entry_id) {
-            Ok(Some(_removed)) => Some(QueueRemoval { removed: true, advanced: false }),
             Ok(None) => None,
             Err(error) => {
                 app_logging::error(format!(
-                    "the playlist entry could not be removed after move: source_playlist_id={source_playlist_id} entry_id={entry_id} error={error}"
+                    "the playlist entry could not be moved: source_playlist_id={source_playlist_id} entry_id={entry_id} playlist_id={playlist_id} error={error}"
                 ));
                 None
             }
