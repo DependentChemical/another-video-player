@@ -10,6 +10,7 @@ export component Sidebar inherits Rectangle {
     callback queue-clicked();
     callback playlists-clicked();
     callback history-clicked();
+    callback settings-clicked();
     callback dismissed();
 
     background: transparent;
@@ -140,6 +141,41 @@ export component Sidebar inherits Rectangle {
                 history-touch := TouchArea {
                     clicked => {
                         root.history-clicked();
+                    }
+                }
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            Rectangle {
+                height: 44px;
+                border-radius: 8px;
+                background: settings-touch.has-hover ? Theme.elevated : transparent;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 12px;
+                    alignment: start;
+                    cross-axis-alignment: center;
+
+                    Icon {
+                        glyph: "\u{e8b8}";
+                        size: 20px;
+                        ink: settings-touch.has-hover ? Theme.fg : Theme.muted;
+                    }
+
+                    Text {
+                        text: "Settings";
+                        color: Theme.fg;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                settings-touch := TouchArea {
+                    clicked => {
+                        root.settings-clicked();
                     }
                 }
             }

@@ -17,7 +17,8 @@ use slint::winit_030::winit::platform::windows::WindowExtWindows;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Timer, TimerMode};
 use ui_kit::{
-    HistoryListEntry, PlayerUi, PlaylistListEntry, QueueListEntry, SourceLists, StatusKind,
+    HistoryListEntry, PlayerUi, PlaylistListEntry, QueueListEntry, SettingsRow, SourceLists,
+    StatusKind,
 };
 
 use crate::app::{App, Message, RetryKind};
@@ -581,6 +582,62 @@ impl Shell {
             let ui_for_history = Rc::clone(&ui);
             ui.on_history_requested(move || {
                 show_history(&app, &ui_for_history);
+            });
+        }
+        // Generated settings dialog backed by `settings.json`.
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_user_settings_requested(move || {
+                show_user_settings(&app, &ui_for_settings);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_set_boolean(move |id, value| {
+                let result = app.set_user_setting_boolean(id.as_str(), value);
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_set_integer(move |id, value| {
+                let result = app.set_user_setting_integer(id.as_str(), i64::from(value));
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_set_string(move |id, value| {
+                let result = app.set_user_setting_string(id.as_str(), value.as_str());
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_set_select(move |id, value| {
+                let result = app.set_user_setting_select(id.as_str(), value.as_str());
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_add_entry(move |list_pointer| {
+                let result = app.add_user_setting_entry(list_pointer.as_str());
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_remove_entry(move |list_pointer, key| {
+                let result = app.remove_user_setting_entry(list_pointer.as_str(), key.as_str());
+                settings_edit_done(&app, &ui_for_settings, result);
             });
         }
         {
@@ -1165,6 +1222,61 @@ fn history_list(app: &App) -> Vec<HistoryListEntry> {
             saved_at: entry.saved_at,
         })
         .collect()
+}
+
+fn user_settings_rows(app: &App) -> Vec<SettingsRow> {
+    app.user_settings_rows()
+        .into_iter()
+        .map(|row| SettingsRow {
+            id: row.id.into(),
+            kind: row.kind.into(),
+            display_name: row.display_name.into(),
+            description: row.description.into(),
+            depth: slint_int(i64::from(row.depth)),
+            value_bool: row.value_bool,
+            value_int: slint_int(row.value_int),
+            value_string: row.value_string.into(),
+            has_minimum: row.has_minimum,
+            minimum: slint_int(row.minimum),
+            has_maximum: row.has_maximum,
+            maximum: slint_int(row.maximum),
+            options: slint::ModelRc::new(slint::VecModel::from(
+                row.options.into_iter().map(slint::SharedString::from).collect::<Vec<_>>(),
+            )),
+            removable: row.removable,
+            can_add: row.can_add,
+            key: row.key.into(),
+            container_path: row.container_path.into(),
+        })
+        .collect()
+}
+
+fn slint_int(value: i64) -> i32 {
+    match i32::try_from(value) {
+        Ok(value) => value,
+        Err(_) if value < 0 => i32::MIN,
+        Err(_) => i32::MAX,
+    }
+}
+
+fn show_user_settings(app: &App, ui: &PlayerUi) {
+    let settings_path = app.settings_path().display().to_string();
+    ui.show_user_settings(&user_settings_rows(app), &settings_path);
+}
+
+fn refresh_user_settings(app: &App, ui: &PlayerUi) {
+    ui.refresh_user_settings(&user_settings_rows(app));
+}
+
+fn settings_edit_done(app: &App, ui: &PlayerUi, result: Result<(), crate::app::Error>) {
+    match result {
+        Ok(()) => {}
+        Err(error) => {
+            app_logging::warning(format!("the setting could not be saved: {error}"));
+            ui.show_toast("The setting could not be saved");
+        }
+    }
+    refresh_user_settings(app, ui);
 }
 
 fn show_history(app: &App, ui: &PlayerUi) {

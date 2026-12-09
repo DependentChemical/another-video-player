@@ -10,12 +10,13 @@ import { PendingDialog } from "slint-ui/PendingDialog.slint";
 import { ToastList, ToastItem } from "slint-ui/Toast.slint";
 import { SourceColumn } from "slint-ui/SourceColumn.slint";
 import { Sidebar } from "slint-ui/Sidebar.slint";
+import { SettingsDialog } from "slint-ui/SettingsDialog.slint";
 import { QueueDialog } from "slint-ui/QueueDialog.slint";
 import { HistoryDialog } from "slint-ui/HistoryDialog.slint";
 import { PlaylistDialog } from "slint-ui/PlaylistDialog.slint";
 import { CreatePlaylistDialog } from "slint-ui/CreatePlaylistDialog.slint";
 import {
-    PlaylistItem, StreamItem, QueueItem, HistoryItem, BufferedRange, SponsorSegment
+    PlaylistItem, StreamItem, QueueItem, HistoryItem, BufferedRange, SponsorSegment, SettingsRow
 } from "slint-ui/types.slint";
 
 import "../fonts/Inter.ttf";
@@ -112,6 +113,10 @@ export component MainWindow inherits Window {
     in property <string> fatal-message: "";
     // The drawer that opens under the top bar when the mascot is clicked.
     in-out property <bool> sidebar-open: false;
+    // The generated user-settings modal backed by `settings.json`.
+    in-out property <bool> user-settings-open: false;
+    in property <[SettingsRow]> settings-rows: [];
+    in property <string> settings-path: "";
     // The queue and history lists shown from the sidebar.
     in-out property <bool> queue-open: false;
     // "Queue" or "Queue [name]" for the shown playlist.
@@ -176,6 +181,14 @@ export component MainWindow inherits Window {
     callback playlist-duplicate-requested(string);
     callback playlist-delete(string);
     callback history-requested();
+    // The Settings entry at the bottom of the sidebar.
+    callback user-settings-requested();
+    callback settings-set-boolean(string, bool);
+    callback settings-set-integer(string, int);
+    callback settings-set-string(string, string);
+    callback settings-set-select(string, string);
+    callback settings-add-entry(string);
+    callback settings-remove-entry(string, string);
     callback queue-item-selected(int);
     callback queue-copy-url(string);
     callback queue-refresh-sources(int);
@@ -385,7 +398,28 @@ export component MainWindow inherits Window {
             root.sidebar-open = false;
             root.history-requested();
         }
+        settings-clicked => {
+            root.sidebar-open = false;
+            root.user-settings-requested();
+        }
         dismissed => { root.sidebar-open = false; }
+    }
+
+    // Settings modal, generated from the bundled `settings.json`.
+    if root.user-settings-open: SettingsDialog {
+        width: parent.width;
+        height: parent.height;
+        open <=> root.user-settings-open;
+        rows: root.settings-rows;
+        settings-path: root.settings-path;
+        title: "Settings";
+        set-boolean(id, value) => { root.settings-set-boolean(id, value); }
+        set-integer(id, value) => { root.settings-set-integer(id, value); }
+        set-string(id, value) => { root.settings-set-string(id, value); }
+        set-select(id, value) => { root.settings-set-select(id, value); }
+        add-entry(id) => { root.settings-add-entry(id); }
+        remove-entry(container-path, key) => { root.settings-remove-entry(container-path, key); }
+        dismissed => { root.user-settings-open = false; }
     }
 
     // Toast notifications (auto-dismiss after 10s, stacked, max 5)

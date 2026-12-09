@@ -889,6 +889,24 @@ impl PlayerUi {
         self.window.set_playlists_open(true);
     }
 
+    /// Opens the generated settings dialog with `rows`, pointing at
+    /// `settings_path`, and shows the `settings.json` file being edited.
+    pub fn show_user_settings(&self, rows: &[SettingsRow], settings_path: &str) {
+        self.window.set_settings_rows(slint::ModelRc::new(slint::VecModel::from(rows.to_vec())));
+        self.window.set_settings_path(settings_path.into());
+        self.window.set_user_settings_open(true);
+    }
+
+    /// Replaces the generated settings dialog's rendered rows.
+    pub fn refresh_user_settings(&self, rows: &[SettingsRow]) {
+        self.window.set_settings_rows(slint::ModelRc::new(slint::VecModel::from(rows.to_vec())));
+    }
+
+    /// Closes the generated settings dialog.
+    pub fn close_user_settings(&self) {
+        self.window.set_user_settings_open(false);
+    }
+
     /// The order the playlist list is shown in.
     pub fn set_playlist_sort(&self, sort: PlaylistSort) {
         self.window.set_playlist_sort(sort.as_str().into());
@@ -1280,6 +1298,44 @@ impl PlayerUi {
     /// Called when the user asks for the active queue.
     pub fn on_queue_requested(&self, handler: impl Fn() + 'static) {
         self.window.on_queue_requested(handler);
+    }
+
+    /// Registers a handler for the Settings entry at the bottom of the sidebar.
+    pub fn on_user_settings_requested(&self, handler: impl Fn() + 'static) {
+        self.window.on_user_settings_requested(handler);
+    }
+
+    /// Registers a handler for boolean settings edits.
+    pub fn on_settings_set_boolean(&self, handler: impl Fn(String, bool) + 'static) {
+        self.window.on_settings_set_boolean(move |id, value| handler(id.to_string(), value));
+    }
+
+    /// Registers a handler for integer settings edits.
+    pub fn on_settings_set_integer(&self, handler: impl Fn(String, i32) + 'static) {
+        self.window.on_settings_set_integer(move |id, value| handler(id.to_string(), value));
+    }
+
+    /// Registers a handler for string settings edits.
+    pub fn on_settings_set_string(&self, handler: impl Fn(String, String) + 'static) {
+        self.window
+            .on_settings_set_string(move |id, value| handler(id.to_string(), value.to_string()));
+    }
+
+    /// Registers a handler for select settings edits.
+    pub fn on_settings_set_select(&self, handler: impl Fn(String, String) + 'static) {
+        self.window
+            .on_settings_set_select(move |id, value| handler(id.to_string(), value.to_string()));
+    }
+
+    /// Registers a handler for adding a spawnable settings entry.
+    pub fn on_settings_add_entry(&self, handler: impl Fn(String) + 'static) {
+        self.window.on_settings_add_entry(move |id| handler(id.to_string()));
+    }
+
+    /// Registers a handler for removing a spawnable settings entry.
+    pub fn on_settings_remove_entry(&self, handler: impl Fn(String, String) + 'static) {
+        self.window
+            .on_settings_remove_entry(move |id, key| handler(id.to_string(), key.to_string()));
     }
 
     /// Called when the user asks for the playback history.

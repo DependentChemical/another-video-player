@@ -768,7 +768,7 @@ pub struct App {
     ytdlp_epoch: Arc<AtomicU64>,
     url_entry_epoch: Arc<AtomicU64>,
     ytdlp: Arc<YtdlpControl>,
-    settings: Settings,
+    settings: Mutex<Settings>,
     session: Session,
     runtime: tokio::runtime::Runtime,
     outbox: Arc<Mutex<Sender<Box<Message>>>>,
@@ -858,7 +858,7 @@ impl App {
             ytdlp_epoch: Arc::new(AtomicU64::new(0)),
             url_entry_epoch: Arc::new(AtomicU64::new(0)),
             ytdlp: Arc::new(YtdlpControl::new(ytdlp.clone())),
-            settings,
+            settings: Mutex::new(settings),
             session,
             runtime,
             outbox: Arc::new(Mutex::new(sender)),
@@ -890,6 +890,179 @@ impl App {
         app.refresh_queue_thumbnails();
         app.start_prefetcher();
         Ok(app)
+    }
+
+    /// A clone of the currently loaded user settings.
+    fn settings_snapshot(&self) -> Settings {
+        match self.settings.lock() {
+            Ok(settings) => settings.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// The `settings.json` file the user settings are read from and written to.
+    pub fn settings_path(&self) -> PathBuf {
+        self.paths.settings()
+    }
+
+    /// Renders the generated settings form from the bundled schema merged
+    /// with the user's `settings.json`, one row per control.
+    pub fn user_settings_rows(&self) -> Vec<settings::form::SettingsRow> {
+        let schema = settings::form::bundled_settings_json();
+        let user = std::fs::read_to_string(self.paths.settings()).ok();
+        settings::form::render_form(schema, user.as_deref())
+    }
+
+    /// Sets a boolean settings leaf addressed by `pointer`, saves it, and
+    /// reloads the running configuration.
+    pub fn set_user_setting_boolean(&self, pointer: &str, value: bool) -> Result<(), Error> {
+        self.set_user_setting_value(pointer, serde_json::Value::Bool(value), "boolean")
+    }
+
+    /// Sets an integer settings leaf addressed by `pointer`, saves it, and
+    /// reloads the running configuration. Values are clamped to the
+    /// `minimum`/`maximum` declared in `settings.json`.
+    pub fn set_user_setting_integer(&self, pointer: &str, value: i64) -> Result<(), Error> {
+        let rendered = self.user_settings_rows();
+        let Some(row) = rendered.iter().find(|row| row.id == pointer && row.kind == "integer")
+        else {
+            return Err(Error::Settings(format!("no generated integer control at {pointer}")));
+        };
+        let mut value = value;
+        if row.has_minimum {
+            value = value.max(row.minimum);
+        }
+        if row.has_maximum {
+            value = value.min(row.maximum);
+        }
+        settings::form::set_value_in_file(
+            self.paths.settings(),
+            settings::form::bundled_settings_json(),
+            pointer,
+            serde_json::Value::Number(value.into()),
+        )
+        .map_err(|error| Error::Settings(error.to_string()))?;
+        self.reload_settings()
+    }
+
+    /// Sets a string settings leaf addressed by `pointer`, saves it, and
+    /// reloads the running configuration.
+    pub fn set_user_setting_string(&self, pointer: &str, value: &str) -> Result<(), Error> {
+        self.set_user_setting_value(pointer, serde_json::Value::String(value.to_string()), "string")
+    }
+
+    /// Sets a select settings leaf addressed by `pointer`, saves it, and
+    /// reloads the running configuration.
+    pub fn set_user_setting_select(&self, pointer: &str, value: &str) -> Result<(), Error> {
+        self.set_user_setting_value(pointer, serde_json::Value::String(value.to_string()), "select")
+    }
+
+    /// Shared save-and-reload path for one generated settings edit.
+    fn set_user_setting_value(
+        &self,
+        pointer: &str,
+        value: serde_json::Value,
+        kind: &str,
+    ) -> Result<(), Error> {
+        let rendered = self.user_settings_rows();
+        if !rendered.iter().any(|row| row.id == pointer && row.kind == kind) {
+            return Err(Error::Settings(format!("no generated {kind} control at {pointer}")));
+        }
+        settings::form::set_value_in_file(
+            self.paths.settings(),
+            settings::form::bundled_settings_json(),
+            pointer,
+            value,
+        )
+        .map_err(|error| Error::Settings(error.to_string()))?;
+        self.reload_settings()
+    }
+
+    /// Adds a new entry to a generated spawnable `main-list`, saves it,
+    /// and reloads the running configuration.
+    pub fn add_user_setting_entry(&self, list_pointer: &str) -> Result<(), Error> {
+        let rendered = self.user_settings_rows();
+        if !rendered
+            .iter()
+            .any(|row| row.kind == "spawnable" && row.id == list_pointer && row.can_add)
+        {
+            return Err(Error::Settings(format!("no generated spawnable list at {list_pointer}")));
+        }
+        settings::form::add_spawnable_entry_in_file(
+            self.paths.settings(),
+            settings::form::bundled_settings_json(),
+            list_pointer,
+            "NewSite",
+        )
+        .map_err(|error| Error::Settings(error.to_string()))?;
+        self.reload_settings()
+    }
+
+    /// Removes `key` from a generated spawnable `main-list`, saves it, and
+    /// reloads the running configuration.
+    pub fn remove_user_setting_entry(&self, list_pointer: &str, key: &str) -> Result<(), Error> {
+        let rendered = self.user_settings_rows();
+        if !rendered.iter().any(|row| {
+            row.kind == "entry"
+                && row.container_path == list_pointer
+                && row.key == key
+                && row.removable
+        }) {
+            return Err(Error::Settings(format!("no generated entry {key} at {list_pointer}")));
+        }
+        settings::form::remove_spawnable_entry_in_file(
+            self.paths.settings(),
+            settings::form::bundled_settings_json(),
+            list_pointer,
+            key,
+        )
+        .map_err(|error| Error::Settings(error.to_string()))?;
+        self.reload_settings()
+    }
+
+    /// Re-reads `settings.json`, rebuilds stream selection, resolver
+    /// arguments, pre-buffering and log verbosity from it.
+    pub fn reload_settings(&self) -> Result<(), Error> {
+        let settings = Settings::load(self.paths.settings())
+            .map_err(|error| Error::Settings(error.to_string()))?;
+        match self.settings.lock() {
+            Ok(mut current) => *current = settings.clone(),
+            Err(poisoned) => *poisoned.into_inner() = settings.clone(),
+        }
+
+        let tool = self.ytdlp.tool();
+        match self.resolver.lock() {
+            Ok(mut resolver) => {
+                *resolver = build_resolver(
+                    &tool,
+                    self.session.cookies_dir(),
+                    &settings,
+                    self.proxy_pool.clone(),
+                );
+            }
+            Err(poisoned) => {
+                let mut resolver = poisoned.into_inner();
+                *resolver = build_resolver(
+                    &tool,
+                    self.session.cookies_dir(),
+                    &settings,
+                    self.proxy_pool.clone(),
+                );
+            }
+        }
+
+        if let Some(level) = app_logging::Level::parse(&settings.log_level()) {
+            app_logging::set_level(level);
+        }
+
+        let is_live = match self.state.lock() {
+            Ok(state) => state.is_live,
+            Err(poisoned) => poisoned.into_inner().is_live,
+        };
+        if let Err(error) = self.engine.set_pre_buffer(settings.pre_buffer_seconds().0, is_live) {
+            app_logging::warning(format!("the pre-buffer setting could not be applied: {error}"));
+        }
+        Ok(())
     }
 
     /// The player.
@@ -3062,7 +3235,7 @@ impl App {
     ) -> Loaded {
         let sources = source_lists(&source);
         let default_plan = self
-            .settings
+            .settings_snapshot()
             .select(&source, url)
             .and_then(|quality| {
                 stream_resolver::plan(&source, &quality)
@@ -3705,9 +3878,10 @@ impl App {
             return Vec::new();
         }
 
+        let settings = self.settings_snapshot();
         let mut marked = Vec::new();
         for segment in &segments {
-            if !self.settings.sponsorblock_skip(&segment.category) {
+            if !settings.sponsorblock_skip(&segment.category) {
                 continue;
             }
             let start = ((segment.start - origin) / span).clamp(0.0, 1.0);
@@ -3747,7 +3921,7 @@ impl App {
         *resolver = build_resolver(
             ytdlp,
             self.session.cookies_dir(),
-            &self.settings,
+            &self.settings_snapshot(),
             self.proxy_pool.clone(),
         );
     }
@@ -3930,7 +4104,7 @@ impl App {
         let resolver = Arc::clone(&self.resolver);
         let ytdlp = Arc::clone(&self.ytdlp);
         let cookies = self.session.cookies_dir().to_path_buf();
-        let settings = self.settings.clone();
+        let settings = self.settings_snapshot();
         let paths = self.paths.clone();
         let proxy_pool = Arc::clone(&self.proxy_pool);
         self.runtime.handle().spawn(async move {
@@ -4196,8 +4370,9 @@ impl App {
         }
 
         let segments = state.sponsorblock_segments.clone();
+        let settings = self.settings_snapshot();
         let ranges = source_youtube::sponsorblock::merged_skip_ranges(&segments, |category| {
-            self.settings.sponsorblock_skip(category)
+            settings.sponsorblock_skip(category)
         });
         if ranges.is_empty() {
             state.sponsorblock_suppressed = None;
@@ -4276,8 +4451,9 @@ impl App {
             return;
         }
         let segments = state.sponsorblock_segments.clone();
+        let settings = self.settings_snapshot();
         let ranges = source_youtube::sponsorblock::merged_skip_ranges(&segments, |category| {
-            self.settings.sponsorblock_skip(category)
+            settings.sponsorblock_skip(category)
         });
         state.sponsorblock_suppressed = ranges
             .iter()
@@ -4301,7 +4477,7 @@ impl App {
         // Every load belongs to a different media, and a cached packet from
         // the old source would be plain garbage to the new demuxer.
         clear_stream_buffer(&self.stream_buffer);
-        let pre_buffer_seconds = self.settings.pre_buffer_seconds().0;
+        let pre_buffer_seconds = self.settings_snapshot().pre_buffer_seconds().0;
         self.engine
             .set_pre_buffer(pre_buffer_seconds, is_live)
             .map_err(|error| error.to_string())?;

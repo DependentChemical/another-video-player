@@ -2,6 +2,8 @@
   "Video-Settings": {
     "display-name": "Video Settings",
     "global": {
+      "display-name": "Global Video Settings",
+      "description": "Default stream preferences used for every site that has no per-site override",
       "sources-default": {
         "video": "best,default",
         "audio": "default,best",
@@ -10,20 +12,41 @@
     },
     "per-site": {
       "display-name": "Per-Site Settings",
+      "description": "Site-specific stream preferences and extra yt-dlp arguments, matched against the source URL",
       "spawnable": {
         "id-value": {
-          "display-name": "Name of the site",
-          "regex": "Regex for the site source URL",
+          "display-name": {
+            "display-name": "Display Name",
+            "description": "Name shown for this site.",
+            "type": "string",
+            "default": "",
+            "value": null
+          },
+          "regex": {
+            "display-name": "Regex for the site source URL",
+            "description": "Regular expression matched against the source URL.",
+            "type": "string",
+            "default": "",
+            "value": null
+          },
           "sources-default": {
             "display-name": "Defaults for sources",
-            "video": "Default video size",
-            "audio": "Default audio quality",
-            "combined": "Default combined quality"
+            "video": "",
+            "audio": "",
+            "combined": ""
+          },
+          "yt-dlp-args": {
+            "display-name": "yt-dlp Arguments",
+            "description": "Arguments appended to yt-dlp for URLs matching this site",
+            "type": "string",
+            "default": null,
+            "value": null
           }
         }
       },
       "main-list": {
         "Youtube": {
+          "display-name": "Youtube",
           "regex": "(?i)^(https?://)?(www\\.|m\\.)?(youtube\\.com|youtu\\.be)/",
           "sources-default": {
             "video": "720,default,best",
@@ -33,7 +56,9 @@
           "yt-dlp-args": {
             "display-name": "yt-dlp Arguments",
             "description": "Arguments appended to yt-dlp for URLs matching this site",
-            "extra": "--extractor-args \"youtube:player_js_variant=tv\""
+            "type": "string",
+            "default": null,
+            "value": null
           }
         }
       }
@@ -54,41 +79,57 @@
       "description": "Automatically skip labeled segments in YouTube videos",
       "sponsor": {
         "display-name": "Sponsor",
+        "description": "Skip paid promotion sponsor segments",
+        "type": "boolean",
         "default": true,
         "value": null
       },
       "selfpromo": {
         "display-name": "Self Promotion",
+        "description": "Skip self-promotion segments",
+        "type": "boolean",
         "default": true,
         "value": null
       },
       "interaction": {
         "display-name": "Interaction Reminder",
+        "description": "Skip calls to like, comment or subscribe",
+        "type": "boolean",
         "default": true,
         "value": null
       },
       "intro": {
         "display-name": "Intro",
+        "description": "Skip intros",
+        "type": "boolean",
         "default": true,
         "value": null
       },
       "outro": {
         "display-name": "Outro",
+        "description": "Skip outros and end cards",
+        "type": "boolean",
         "default": true,
         "value": null
       },
       "preview": {
         "display-name": "Preview",
+        "description": "Skip previews and recaps",
+        "type": "boolean",
         "default": true,
         "value": null
       },
       "hook": {
         "display-name": "Hook",
+        "description": "Skip hooks and teasers",
+        "type": "boolean",
         "default": true,
         "value": null
       },
       "filler": {
         "display-name": "Filler",
+        "description": "Skip filler tangents",
+        "type": "boolean",
         "default": true,
         "value": null
       }

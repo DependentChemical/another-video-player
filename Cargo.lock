@@ -263,7 +263,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-core"
-version = "0.4.108"
+version = "0.4.109"
 dependencies = [
  "app-logging",
  "image",
@@ -6587,6 +6587,8 @@ version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap 2.14.2",
  "itoa",
  "memchr",
  "serde",
@@ -6699,7 +6701,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.4.82"
+version = "0.4.83"
 dependencies = [
  "media-model",
  "regex",
@@ -8234,7 +8236,7 @@ dependencies = [
 
 [[package]]
 name = "ui-kit"
-version = "0.4.95"
+version = "0.4.96"
 dependencies = [
  "arboard",
  "chrono",
