@@ -902,9 +902,15 @@ impl PlayerUi {
         self.window.set_settings_rows(slint::ModelRc::new(slint::VecModel::from(rows.to_vec())));
     }
 
+    /// Whether the generated settings dialog has unsaved changes.
+    pub fn set_user_settings_dirty(&self, dirty: bool) {
+        self.window.set_settings_dirty(dirty);
+    }
+
     /// Closes the generated settings dialog.
     pub fn close_user_settings(&self) {
         self.window.set_user_settings_open(false);
+        self.window.set_settings_dirty(false);
     }
 
     /// The order the playlist list is shown in.
@@ -1336,6 +1342,26 @@ impl PlayerUi {
     pub fn on_settings_remove_entry(&self, handler: impl Fn(String, String) + 'static) {
         self.window
             .on_settings_remove_entry(move |id, key| handler(id.to_string(), key.to_string()));
+    }
+
+    /// Registers a handler for saving without closing.
+    pub fn on_settings_save_requested(&self, handler: impl Fn() + 'static) {
+        self.window.on_settings_save_requested(handler);
+    }
+
+    /// Registers a handler for saving changes and closing.
+    pub fn on_settings_keep_changes(&self, handler: impl Fn() + 'static) {
+        self.window.on_settings_keep_changes(handler);
+    }
+
+    /// Registers a handler for discarding changes and closing.
+    pub fn on_settings_discard_changes(&self, handler: impl Fn() + 'static) {
+        self.window.on_settings_discard_changes(handler);
+    }
+
+    /// Registers a handler for ordinary dismissal after unsaved checks.
+    pub fn on_user_settings_dismissed(&self, handler: impl Fn() + 'static) {
+        self.window.on_user_settings_dismissed(handler);
     }
 
     /// Called when the user asks for the playback history.

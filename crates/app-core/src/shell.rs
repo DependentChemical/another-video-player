@@ -596,7 +596,7 @@ impl Shell {
             let app = Arc::clone(&app);
             let ui_for_settings = Rc::clone(&ui);
             ui.on_settings_set_boolean(move |id, value| {
-                let result = app.set_user_setting_boolean(id.as_str(), value);
+                let result = app.stage_user_setting_boolean(id.as_str(), value);
                 settings_edit_done(&app, &ui_for_settings, result);
             });
         }
@@ -604,7 +604,7 @@ impl Shell {
             let app = Arc::clone(&app);
             let ui_for_settings = Rc::clone(&ui);
             ui.on_settings_set_integer(move |id, value| {
-                let result = app.set_user_setting_integer(id.as_str(), i64::from(value));
+                let result = app.stage_user_setting_integer(id.as_str(), i64::from(value));
                 settings_edit_done(&app, &ui_for_settings, result);
             });
         }
@@ -612,7 +612,7 @@ impl Shell {
             let app = Arc::clone(&app);
             let ui_for_settings = Rc::clone(&ui);
             ui.on_settings_set_string(move |id, value| {
-                let result = app.set_user_setting_string(id.as_str(), value.as_str());
+                let result = app.stage_user_setting_string(id.as_str(), value.as_str());
                 settings_edit_done(&app, &ui_for_settings, result);
             });
         }
@@ -620,7 +620,7 @@ impl Shell {
             let app = Arc::clone(&app);
             let ui_for_settings = Rc::clone(&ui);
             ui.on_settings_set_select(move |id, value| {
-                let result = app.set_user_setting_select(id.as_str(), value.as_str());
+                let result = app.stage_user_setting_select(id.as_str(), value.as_str());
                 settings_edit_done(&app, &ui_for_settings, result);
             });
         }
@@ -628,7 +628,7 @@ impl Shell {
             let app = Arc::clone(&app);
             let ui_for_settings = Rc::clone(&ui);
             ui.on_settings_add_entry(move |list_pointer| {
-                let result = app.add_user_setting_entry(list_pointer.as_str());
+                let result = app.stage_user_setting_entry_add(list_pointer.as_str());
                 settings_edit_done(&app, &ui_for_settings, result);
             });
         }
@@ -636,8 +636,52 @@ impl Shell {
             let app = Arc::clone(&app);
             let ui_for_settings = Rc::clone(&ui);
             ui.on_settings_remove_entry(move |list_pointer, key| {
-                let result = app.remove_user_setting_entry(list_pointer.as_str(), key.as_str());
+                let result =
+                    app.stage_user_setting_entry_remove(list_pointer.as_str(), key.as_str());
                 settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_save_requested(move || {
+                match app.save_user_settings() {
+                    Ok(()) => {}
+                    Err(error) => {
+                        app_logging::warning(format!("the settings could not be saved: {error}"));
+                        ui_for_settings.show_toast("The settings could not be saved");
+                    }
+                }
+                refresh_user_settings(&app, &ui_for_settings);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_keep_changes(move || match app.save_user_settings() {
+                Ok(()) => {
+                    ui_for_settings.close_user_settings();
+                    app.close_user_settings_editor();
+                }
+                Err(error) => {
+                    app_logging::warning(format!("the settings could not be saved: {error}"));
+                    ui_for_settings.show_toast("The settings could not be saved");
+                    refresh_user_settings(&app, &ui_for_settings);
+                }
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_discard_changes(move || {
+                app.discard_and_close_user_settings();
+                ui_for_settings.close_user_settings();
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            ui.on_user_settings_dismissed(move || {
+                app.close_user_settings_editor();
             });
         }
         {
@@ -1260,12 +1304,21 @@ fn slint_int(value: i64) -> i32 {
 }
 
 fn show_user_settings(app: &App, ui: &PlayerUi) {
+    match app.begin_user_settings() {
+        Ok(()) => {}
+        Err(error) => {
+            app_logging::warning(format!("the settings could not be opened: {error}"));
+            ui.show_toast("The settings could not be opened");
+        }
+    }
     let settings_path = app.settings_path().display().to_string();
     ui.show_user_settings(&user_settings_rows(app), &settings_path);
+    ui.set_user_settings_dirty(app.user_settings_dirty());
 }
 
 fn refresh_user_settings(app: &App, ui: &PlayerUi) {
     ui.refresh_user_settings(&user_settings_rows(app));
+    ui.set_user_settings_dirty(app.user_settings_dirty());
 }
 
 fn settings_edit_done(app: &App, ui: &PlayerUi, result: Result<(), crate::app::Error>) {

@@ -116,6 +116,7 @@ export component MainWindow inherits Window {
     // The generated user-settings modal backed by `settings.json`.
     in-out property <bool> user-settings-open: false;
     in property <[SettingsRow]> settings-rows: [];
+    in property <bool> settings-dirty: false;
     in property <string> settings-path: "";
     // The queue and history lists shown from the sidebar.
     in-out property <bool> queue-open: false;
@@ -189,6 +190,10 @@ export component MainWindow inherits Window {
     callback settings-set-select(string, string);
     callback settings-add-entry(string);
     callback settings-remove-entry(string, string);
+    callback settings-save-requested();
+    callback settings-keep-changes();
+    callback settings-discard-changes();
+    callback user-settings-dismissed();
     callback queue-item-selected(int);
     callback queue-copy-url(string);
     callback queue-refresh-sources(int);
@@ -411,6 +416,7 @@ export component MainWindow inherits Window {
         height: parent.height;
         open <=> root.user-settings-open;
         rows: root.settings-rows;
+        dirty: root.settings-dirty;
         settings-path: root.settings-path;
         title: "Settings";
         set-boolean(id, value) => { root.settings-set-boolean(id, value); }
@@ -419,7 +425,13 @@ export component MainWindow inherits Window {
         set-select(id, value) => { root.settings-set-select(id, value); }
         add-entry(id) => { root.settings-add-entry(id); }
         remove-entry(container-path, key) => { root.settings-remove-entry(container-path, key); }
-        dismissed => { root.user-settings-open = false; }
+        save-requested => { root.settings-save-requested(); }
+        keep-changes => { root.settings-keep-changes(); }
+        discard-changes => { root.settings-discard-changes(); }
+        dismissed => {
+            root.user-settings-open = false;
+            root.user-settings-dismissed();
+        }
     }
 
     // Toast notifications (auto-dismiss after 10s, stacked, max 5)

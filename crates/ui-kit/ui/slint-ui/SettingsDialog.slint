@@ -315,23 +315,49 @@ component SettingsRowView inherits VerticalLayout {
 export component SettingsDialog inherits Rectangle {
     in-out property <bool> open: false;
     in property <[SettingsRow]> rows: [];
+    in property <bool> dirty: false;
     in property <string> title: "Settings";
     in property <string> settings-path: "";
+    private property <bool> confirm-close-open: false;
     callback set-boolean(string, bool);
     callback set-integer(string, int);
     callback set-string(string, string);
     callback set-select(string, string);
     callback add-entry(string);
     callback remove-entry(string, string);
+    callback save-requested();
+    callback keep-changes();
+    callback discard-changes();
     callback dismissed();
+
+    function request-close() {
+        if root.confirm-close-open {
+            return;
+        }
+        if root.dirty {
+            root.confirm-close-open = true;
+            return;
+        }
+        root.open = false;
+        root.dismissed();
+    }
+
+    changed open => {
+        if !root.open {
+            root.confirm-close-open = false;
+        }
+    }
+
+    changed dirty => {
+        if !root.dirty {
+            root.confirm-close-open = false;
+        }
+    }
 
     background: #00000088;
 
     TouchArea {
-        clicked => {
-            root.open = false;
-            root.dismissed();
-        }
+        clicked => { root.request-close(); }
     }
 
     panel := Rectangle {
@@ -379,15 +405,14 @@ export component SettingsDialog inherits Rectangle {
                 }
 
                 CloseButton {
-                    clicked => {
-                        root.open = false;
-                        root.dismissed();
-                    }
+                    clicked => { root.request-close(); }
                 }
             }
 
             ScrollView {
                 vertical-stretch: 1;
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: always-off;
 
                 VerticalLayout {
                     spacing: 6px;
@@ -407,14 +432,98 @@ export component SettingsDialog inherits Rectangle {
 
             HorizontalLayout {
                 alignment: end;
+                spacing: 8px;
+
                 FlatButton {
                     width: 90px;
                     height: 34px;
                     label: "Close";
+                    clicked => { root.request-close(); }
+                }
+
+                FlatButton {
+                    width: 100px;
+                    height: 34px;
+                    label: "Save";
                     primary: true;
-                    clicked => {
-                        root.open = false;
-                        root.dismissed();
+                    enabled: root.dirty;
+                    clicked => { root.save-requested(); }
+                }
+            }
+        }
+
+        if root.confirm-close-open: Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: transparent;
+
+            TouchArea { }
+
+            confirmation-panel := Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: min(parent.width - 40px, 420px);
+                height: 190px;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.panel;
+                drop-shadow-blur: 18px;
+                drop-shadow-color: #000000c0;
+
+                TouchArea { }
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Unsaved changes";
+                        color: Theme.fg;
+                        font-size: 17px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "Keep your changes, discard them, or continue editing?";
+                        color: Theme.muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                        vertical-stretch: 1;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+
+                        FlatButton {
+                            width: 100px;
+                            height: 32px;
+                            label: "Cancel";
+                            clicked => { root.confirm-close-open = false; }
+                        }
+
+                        FlatButton {
+                            width: 110px;
+                            height: 32px;
+                            label: "Discard changes";
+                            clicked => {
+                                root.confirm-close-open = false;
+                                root.discard-changes();
+                            }
+                        }
+
+                        FlatButton {
+                            width: 110px;
+                            height: 32px;
+                            label: "Keep changes";
+                            primary: true;
+                            clicked => {
+                                root.confirm-close-open = false;
+                                root.keep-changes();
+                            }
+                        }
                     }
                 }
             }

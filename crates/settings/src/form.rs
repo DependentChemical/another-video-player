@@ -21,6 +21,15 @@ pub fn bundled_settings_json() -> &'static str {
     crate::BUILTIN
 }
 
+/// Sets `value` at `pointer` in an in-memory document.
+pub fn set_value_in_document(
+    document: &mut Value,
+    pointer: &str,
+    value: Value,
+) -> Result<(), crate::Error> {
+    set_pointer(document, pointer, value).map_err(crate::Error::Invalid)
+}
+
 /// Sets `value` at `pointer` in `path`, writing back a pretty-printed
 /// document. A missing file is seeded from `schema_json`; an unparsable
 /// existing file is an error, never silently replaced.
@@ -32,25 +41,22 @@ pub fn set_value_in_file(
 ) -> Result<(), crate::Error> {
     let path = path.as_ref();
     let mut document = read_or_seed(path, schema_json)?;
-    set_pointer(&mut document, pointer, value).map_err(crate::Error::Invalid)?;
+    set_value_in_document(&mut document, pointer, value)?;
     write_document_atomic(path, &document)
 }
 
-/// Adds a new entry to the `main-list` at `list_pointer`, cloning the
-/// `spawnable/id-value` template of the container. Returns the new key.
-pub fn add_spawnable_entry_in_file(
-    path: impl AsRef<std::path::Path>,
+/// Adds a new entry to an in-memory `main-list`, cloning the container's
+/// `spawnable/id-value` template. Returns the new key.
+pub fn add_spawnable_entry_in_document(
+    document: &mut Value,
     schema_json: &str,
     list_pointer: &str,
     key_prefix: &str,
 ) -> Result<String, crate::Error> {
-    let path = path.as_ref();
-    let mut document = read_or_seed(path, schema_json)?;
-
     let container_pointer = list_pointer.strip_suffix("/main-list").unwrap_or(list_pointer);
     let template_pointer = join_pointer(&join_pointer(container_pointer, "spawnable"), "id-value");
     let schema = parse_document(schema_json).unwrap_or_else(|| Value::Object(Map::new()));
-    let rendered_user = serde_json::to_string(&document).unwrap_or_else(|_| "{}".to_string());
+    let rendered_user = serde_json::to_string(document).unwrap_or_else(|_| "{}".to_string());
     let rendered_rows = render_form(schema_json, Some(rendered_user.as_str()));
     let template = rendered_rows
         .iter()
@@ -60,7 +66,7 @@ pub fn add_spawnable_entry_in_file(
         .unwrap_or_else(|| Value::Object(Map::new()));
     let mut template = materialize_spawnable_template(template);
 
-    let existing_keys: Vec<String> = get_pointer(&document, list_pointer)
+    let existing_keys: Vec<String> = get_pointer(document, list_pointer)
         .and_then(Value::as_object)
         .map(|map| map.keys().cloned().collect())
         .unwrap_or_default();
@@ -89,7 +95,22 @@ pub fn add_spawnable_entry_in_file(
     }
 
     let entry_pointer = join_pointer(list_pointer, &key);
-    set_pointer(&mut document, &entry_pointer, template).map_err(crate::Error::Invalid)?;
+    set_value_in_document(document, &entry_pointer, template)?;
+    Ok(key)
+}
+
+/// Adds a new entry to the `main-list` at `list_pointer`, cloning the
+/// `spawnable/id-value` template of the container. Returns the new key.
+pub fn add_spawnable_entry_in_file(
+    path: impl AsRef<std::path::Path>,
+    schema_json: &str,
+    list_pointer: &str,
+    key_prefix: &str,
+) -> Result<String, crate::Error> {
+    let path = path.as_ref();
+    let mut document = read_or_seed(path, schema_json)?;
+    let key =
+        add_spawnable_entry_in_document(&mut document, schema_json, list_pointer, key_prefix)?;
     write_document_atomic(path, &document)?;
     Ok(key)
 }
@@ -121,6 +142,16 @@ fn materialize_spawnable_template(template: Value) -> Value {
     Value::Object(out)
 }
 
+/// Removes the entry `key` from an in-memory `main-list`, returning whether
+/// anything was removed.
+pub fn remove_spawnable_entry_in_document(
+    document: &mut Value,
+    list_pointer: &str,
+    key: &str,
+) -> bool {
+    remove_pointer_key(document, list_pointer, key)
+}
+
 /// Removes the entry `key` from the `main-list` at `list_pointer`. A
 /// missing file or entry renders this a no-op; an unparsable existing file
 /// is an error.
@@ -135,8 +166,16 @@ pub fn remove_spawnable_entry_in_file(
         return Ok(());
     }
     let mut document = read_or_seed(path, schema_json)?;
-    remove_pointer_key(&mut document, list_pointer, key);
+    remove_spawnable_entry_in_document(&mut document, list_pointer, key);
     write_document_atomic(path, &document)
+}
+
+/// Writes a complete settings document atomically.
+pub fn save_document(
+    path: impl AsRef<std::path::Path>,
+    document: &Value,
+) -> Result<(), crate::Error> {
+    write_document_atomic(path.as_ref(), document)
 }
 
 fn read_or_seed(path: &std::path::Path, schema_json: &str) -> Result<Value, crate::Error> {
@@ -257,6 +296,108 @@ pub struct SettingsRow {
     pub key: String,
     /// JSON pointer to the `main-list`, for spawnable and entry rows.
     pub container_path: String,
+}
+
+/// An in-memory editing session over one `settings.json` document.
+///
+/// Schema comes from the bundled `settings.json`. `original_document` is
+/// the on-disk state at opening (or seeded bundled contents when no user
+/// file exists); `draft_document` holds unsaved edits. Nothing reaches
+/// disk until [`SettingsEditor::save_to_file`] succeeds.
+#[derive(Debug, Clone)]
+pub struct SettingsEditor {
+    schema_json: String,
+    original_document: Value,
+    draft_document: Value,
+}
+
+impl SettingsEditor {
+    /// Opens `path`, seeded from `schema_json` when no file exists. An
+    /// unparsable existing file is an error and is never replaced.
+    pub fn open(
+        schema_json: &str,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, crate::Error> {
+        let original_document = read_or_seed(path.as_ref(), schema_json)?;
+        Ok(Self {
+            schema_json: schema_json.to_string(),
+            original_document: original_document.clone(),
+            draft_document: original_document,
+        })
+    }
+
+    /// Opens an editing session over an already-loaded document.
+    pub fn new(schema_json: &str, document: Value) -> Self {
+        Self {
+            schema_json: schema_json.to_string(),
+            original_document: document.clone(),
+            draft_document: document,
+        }
+    }
+
+    /// Rendered rows for the current draft.
+    pub fn rows(&self) -> Vec<SettingsRow> {
+        let rendered_user =
+            serde_json::to_string(&self.draft_document).unwrap_or_else(|_| "{}".to_string());
+        render_form(&self.schema_json, Some(rendered_user.as_str()))
+    }
+
+    /// Whether the draft differs from the saved original.
+    pub fn is_dirty(&self) -> bool {
+        self.original_document != self.draft_document
+    }
+
+    /// The current draft document.
+    pub fn draft_document(&self) -> &Value {
+        &self.draft_document
+    }
+
+    /// The saved original document.
+    pub fn original_document(&self) -> &Value {
+        &self.original_document
+    }
+
+    /// Sets one generated value location in the draft.
+    pub fn set_value(&mut self, pointer: &str, value: Value) -> Result<(), crate::Error> {
+        set_value_in_document(&mut self.draft_document, pointer, value)
+    }
+
+    /// Adds one spawnable entry in the draft. Returns the generated key.
+    pub fn add_spawnable_entry(
+        &mut self,
+        list_pointer: &str,
+        key_prefix: &str,
+    ) -> Result<String, crate::Error> {
+        add_spawnable_entry_in_document(
+            &mut self.draft_document,
+            &self.schema_json,
+            list_pointer,
+            key_prefix,
+        )
+    }
+
+    /// Removes one spawnable entry in the draft.
+    pub fn remove_spawnable_entry(&mut self, list_pointer: &str, key: &str) -> bool {
+        remove_spawnable_entry_in_document(&mut self.draft_document, list_pointer, key)
+    }
+
+    /// Discards all unsaved edits, restoring the original document.
+    pub fn discard(&mut self) {
+        self.draft_document = self.original_document.clone();
+    }
+
+    /// Saves the current draft atomically and makes it the new original.
+    pub fn save_to_file(&mut self, path: impl AsRef<std::path::Path>) -> Result<(), crate::Error> {
+        let path = path.as_ref();
+        write_document_atomic(path, &self.draft_document)?;
+        self.original_document = self.draft_document.clone();
+        Ok(())
+    }
+
+    /// Marks an already-written draft as saved.
+    pub fn mark_saved(&mut self) {
+        self.original_document = self.draft_document.clone();
+    }
 }
 
 /// Keys that carry schema metadata rather than nested settings.
@@ -1060,6 +1201,30 @@ mod tests {
 
     fn render(schema: &str, user: Option<&str>) -> Vec<SettingsRow> {
         render_form(schema, user)
+    }
+
+    #[test]
+    fn editor_tracks_unsaved_changes_discard_and_save() {
+        let dir = std::env::temp_dir().join(format!("flatline-editor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("settings.json");
+        let mut editor = SettingsEditor::open(bundled_settings_json(), &path).expect("open");
+        assert!(!editor.is_dirty());
+        assert!(!path.is_file(), "opening must not write the file");
+
+        let pointer = "/Player-Settings/SponsorBlock/sponsor/value";
+        editor.set_value(pointer, Value::Bool(false)).expect("stage");
+        assert!(editor.is_dirty());
+        editor.discard();
+        assert!(!editor.is_dirty());
+        editor.set_value(pointer, Value::Bool(false)).expect("stage again");
+        editor.save_to_file(&path).expect("save");
+        assert!(!editor.is_dirty());
+        assert!(path.is_file());
+        let doc = parse_document(&std::fs::read_to_string(&path).expect("read")).expect("parses");
+        assert_eq!(get_pointer(&doc, pointer), Some(&Value::Bool(false)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

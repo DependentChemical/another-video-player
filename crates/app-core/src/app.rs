@@ -769,6 +769,8 @@ pub struct App {
     url_entry_epoch: Arc<AtomicU64>,
     ytdlp: Arc<YtdlpControl>,
     settings: Mutex<Settings>,
+    /// Unsaved edits for the generated settings dialog.
+    settings_draft: Mutex<Option<settings::form::SettingsEditor>>,
     session: Session,
     runtime: tokio::runtime::Runtime,
     outbox: Arc<Mutex<Sender<Box<Message>>>>,
@@ -859,6 +861,7 @@ impl App {
             url_entry_epoch: Arc::new(AtomicU64::new(0)),
             ytdlp: Arc::new(YtdlpControl::new(ytdlp.clone())),
             settings: Mutex::new(settings),
+            settings_draft: Mutex::new(None),
             session,
             runtime,
             outbox: Arc::new(Mutex::new(sender)),
@@ -907,10 +910,211 @@ impl App {
 
     /// Renders the generated settings form from the bundled schema merged
     /// with the user's `settings.json`, one row per control.
+    ///
+    /// While the settings dialog is open, rendered values come from its
+    /// unsaved in-memory draft; nothing else needs to read the draft.
     pub fn user_settings_rows(&self) -> Vec<settings::form::SettingsRow> {
         let schema = settings::form::bundled_settings_json();
+        let draft = match self.settings_draft.lock() {
+            Ok(draft) => draft,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(editor) = draft.as_ref() {
+            return editor.rows();
+        }
         let user = std::fs::read_to_string(self.paths.settings()).ok();
         settings::form::render_form(schema, user.as_deref())
+    }
+
+    /// Opens an in-memory editing session over `settings.json`, seeded
+    /// from bundled defaults when no user file exists. Nothing is written
+    /// to disk until [`App::save_user_settings`] succeeds.
+    pub fn begin_user_settings(&self) -> Result<(), Error> {
+        let editor = settings::form::SettingsEditor::open(
+            settings::form::bundled_settings_json(),
+            self.paths.settings(),
+        )
+        .map_err(|error| Error::Settings(error.to_string()))?;
+        match self.settings_draft.lock() {
+            Ok(mut slot) => *slot = Some(editor),
+            Err(poisoned) => *poisoned.into_inner() = Some(editor),
+        }
+        Ok(())
+    }
+
+    /// Whether the current settings draft has unsaved changes.
+    pub fn user_settings_dirty(&self) -> bool {
+        match self.settings_draft.lock() {
+            Ok(draft) => draft.as_ref().is_some_and(settings::form::SettingsEditor::is_dirty),
+            Err(poisoned) => {
+                poisoned.into_inner().as_ref().is_some_and(settings::form::SettingsEditor::is_dirty)
+            }
+        }
+    }
+
+    /// Closes the editing session without writing unsaved changes.
+    pub fn close_user_settings_editor(&self) {
+        match self.settings_draft.lock() {
+            Ok(mut draft) => *draft = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+    }
+
+    /// Stages a boolean settings leaf addressed by `pointer`.
+    pub fn stage_user_setting_boolean(&self, pointer: &str, value: bool) -> Result<(), Error> {
+        self.stage_user_setting_value(pointer, serde_json::Value::Bool(value), "boolean")
+    }
+
+    /// Stages an integer settings leaf addressed by `pointer`, clamped to
+    /// `minimum`/`maximum` declared in `settings.json`.
+    pub fn stage_user_setting_integer(&self, pointer: &str, value: i64) -> Result<(), Error> {
+        let rendered = self.user_settings_rows();
+        let Some(row) = rendered.iter().find(|row| row.id == pointer && row.kind == "integer")
+        else {
+            return Err(Error::Settings(format!("no generated integer control at {pointer}")));
+        };
+        let mut value = value;
+        if row.has_minimum {
+            value = value.max(row.minimum);
+        }
+        if row.has_maximum {
+            value = value.min(row.maximum);
+        }
+        let value = serde_json::Value::Number(value.into());
+        let mut draft = match self.settings_draft.lock() {
+            Ok(draft) => draft,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(editor) = draft.as_mut() else {
+            return Err(Error::Settings("no settings editing session".into()));
+        };
+        editor.set_value(pointer, value).map_err(|error| Error::Settings(error.to_string()))
+    }
+
+    /// Stages a string settings leaf addressed by `pointer`.
+    pub fn stage_user_setting_string(&self, pointer: &str, value: &str) -> Result<(), Error> {
+        self.stage_user_setting_value(
+            pointer,
+            serde_json::Value::String(value.to_string()),
+            "string",
+        )
+    }
+
+    /// Stages a select settings leaf addressed by `pointer`.
+    pub fn stage_user_setting_select(&self, pointer: &str, value: &str) -> Result<(), Error> {
+        self.stage_user_setting_value(
+            pointer,
+            serde_json::Value::String(value.to_string()),
+            "select",
+        )
+    }
+
+    fn stage_user_setting_value(
+        &self,
+        pointer: &str,
+        value: serde_json::Value,
+        kind: &str,
+    ) -> Result<(), Error> {
+        let rendered = self.user_settings_rows();
+        if !rendered.iter().any(|row| row.id == pointer && row.kind == kind) {
+            return Err(Error::Settings(format!("no generated {kind} control at {pointer}")));
+        }
+        let mut draft = match self.settings_draft.lock() {
+            Ok(draft) => draft,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(editor) = draft.as_mut() else {
+            return Err(Error::Settings("no settings editing session".into()));
+        };
+        editor.set_value(pointer, value).map_err(|error| Error::Settings(error.to_string()))
+    }
+
+    /// Stages a new entry in a generated spawnable `main-list`.
+    pub fn stage_user_setting_entry_add(&self, list_pointer: &str) -> Result<(), Error> {
+        let rendered = self.user_settings_rows();
+        if !rendered
+            .iter()
+            .any(|row| row.kind == "spawnable" && row.id == list_pointer && row.can_add)
+        {
+            return Err(Error::Settings(format!("no generated spawnable list at {list_pointer}")));
+        }
+        let mut draft = match self.settings_draft.lock() {
+            Ok(draft) => draft,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(editor) = draft.as_mut() else {
+            return Err(Error::Settings("no settings editing session".into()));
+        };
+        editor
+            .add_spawnable_entry(list_pointer, "NewSite")
+            .map_err(|error| Error::Settings(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Stages removal of `key` from a generated spawnable `main-list`.
+    pub fn stage_user_setting_entry_remove(
+        &self,
+        list_pointer: &str,
+        key: &str,
+    ) -> Result<(), Error> {
+        let rendered = self.user_settings_rows();
+        if !rendered.iter().any(|row| {
+            row.kind == "entry"
+                && row.container_path == list_pointer
+                && row.key == key
+                && row.removable
+        }) {
+            return Err(Error::Settings(format!("no generated entry {key} at {list_pointer}")));
+        }
+        let mut draft = match self.settings_draft.lock() {
+            Ok(draft) => draft,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(editor) = draft.as_mut() else {
+            return Err(Error::Settings("no settings editing session".into()));
+        };
+        editor.remove_spawnable_entry(list_pointer, key);
+        Ok(())
+    }
+
+    /// Atomically saves the current draft, reloads the running
+    /// configuration, and makes the saved document the new original.
+    pub fn save_user_settings(&self) -> Result<(), Error> {
+        let mut draft = match self.settings_draft.lock() {
+            Ok(draft) => draft,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(editor) = draft.as_mut() else {
+            return Err(Error::Settings("no settings editing session".into()));
+        };
+        editor
+            .save_to_file(self.paths.settings())
+            .map_err(|error| Error::Settings(error.to_string()))?;
+        drop(draft);
+        self.reload_settings()
+    }
+
+    /// Discards all unsaved edits, restoring the original document.
+    pub fn discard_user_settings(&self) {
+        match self.settings_draft.lock() {
+            Ok(mut draft) => {
+                if let Some(editor) = draft.as_mut() {
+                    editor.discard();
+                }
+            }
+            Err(poisoned) => {
+                let mut draft = poisoned.into_inner();
+                if let Some(editor) = draft.as_mut() {
+                    editor.discard();
+                }
+            }
+        }
+    }
+
+    /// Discards unsaved edits and closes the generated settings session.
+    pub fn discard_and_close_user_settings(&self) {
+        self.discard_user_settings();
+        self.close_user_settings_editor();
     }
 
     /// Sets a boolean settings leaf addressed by `pointer`, saves it, and
