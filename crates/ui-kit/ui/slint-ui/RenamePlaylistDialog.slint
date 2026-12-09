@@ -1,5 +1,6 @@
 import { Theme } from "../theme.slint";
 import { FlatButton } from "../widgets.slint";
+import { InputBar } from "input_bar.slint";
 
 // Asks for the new name of a playlist.
 //
@@ -61,29 +62,12 @@ export component RenamePlaylistDialog inherits Rectangle {
                 vertical-alignment: center;
             }
 
-            Rectangle {
+            InputBar {
                 height: 36px;
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: input.has-focus ? Theme.accent : Theme.border;
-                background: Theme.elevated;
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-
-                    input := TextInput {
-                        horizontal-stretch: 1;
-                        vertical-stretch: 1;
-                        text <=> root.name-text;
-                        color: Theme.fg;
-                        font-size: 13px;
-                        vertical-alignment: center;
-                        accepted => {
-                            root.submit();
-                        }
-                    }
-                }
+                margin: 10px;
+                font-size: 13px;
+                text <=> root.name-text;
+                accepted => { root.submit(); }
             }
 
             if root.error != "": Text {

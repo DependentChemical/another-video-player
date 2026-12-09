@@ -1,7 +1,8 @@
-import { ComboBox, ScrollView, SpinBox } from "std-widgets.slint";
+import { ComboBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { CloseButton, FlatButton } from "../widgets.slint";
 import { SettingsRow } from "types.slint";
+import { InputBar } from "input_bar.slint";
 
 // A toggle button rendered for boolean settings.
 component SettingsToggle inherits Rectangle {
@@ -149,12 +150,25 @@ component SettingsRowView inherits VerticalLayout {
                 }
             }
 
-            SpinBox {
+            InputBar {
                 width: 110px;
-                value: settings-row.value-int;
-                minimum: settings-row.has-minimum ? settings-row.minimum : -2147483647;
-                maximum: settings-row.has-maximum ? settings-row.maximum : 2147483647;
-                edited(value) => { root.set-integer(settings-row.id, value); }
+                height: 30px;
+                margin: 6px;
+                font-size: 12px;
+                text: settings-row.value-int + "";
+                background-color: Theme.panel;
+                edited => {
+                    if self.text.is-float() {
+                        let parsed = Math.round(self.text.to-float());
+                        let clamped-min = settings-row.has-minimum
+                            ? Math.max(settings-row.minimum, parsed)
+                            : parsed;
+                        let clamped = settings-row.has-maximum
+                            ? Math.min(settings-row.maximum, clamped-min)
+                            : clamped-min;
+                        root.set-integer(settings-row.id, clamped);
+                    }
+                }
             }
         }
     }
@@ -192,28 +206,14 @@ component SettingsRowView inherits VerticalLayout {
                 }
             }
 
-            Rectangle {
+            InputBar {
                 width: 160px;
                 height: 30px;
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: input.has-focus ? Theme.accent : Theme.border;
-                background: Theme.panel;
-
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-right: 6px;
-
-                    input := TextInput {
-                        horizontal-stretch: 1;
-                        height: parent.height;
-                        text: settings-row.value-string;
-                        color: Theme.fg;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        edited => { root.set-string(settings-row.id, input.text); }
-                    }
-                }
+                margin: 6px;
+                font-size: 12px;
+                text: settings-row.value-string;
+                background-color: Theme.panel;
+                edited => { root.set-string(settings-row.id, self.text); }
             }
         }
     }
