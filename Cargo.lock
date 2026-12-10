@@ -263,7 +263,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-core"
-version = "0.4.115"
+version = "0.4.116"
 dependencies = [
  "app-logging",
  "image",
@@ -7163,7 +7163,7 @@ version = "0.4.80"
 
 [[package]]
 name = "stream-resolver"
-version = "0.4.84"
+version = "0.4.85"
 dependencies = [
  "app-logging",
  "media-model",

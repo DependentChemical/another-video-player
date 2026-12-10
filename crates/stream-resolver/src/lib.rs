@@ -124,7 +124,6 @@ pub struct Resolver {
     tool: ytdlp_tool::YtDlp,
     cookies: BTreeMap<Service, std::path::PathBuf>,
     args: Vec<String>,
-    service_args: BTreeMap<Service, Vec<String>>,
     site_args: Vec<(regex::Regex, Vec<String>)>,
     proxy_pool: Option<Arc<ProxyPool>>,
 }
@@ -136,7 +135,6 @@ impl Resolver {
             tool,
             cookies: BTreeMap::new(),
             args: Vec::new(),
-            service_args: BTreeMap::new(),
             site_args: Vec::new(),
             proxy_pool: None,
         }
@@ -158,20 +156,8 @@ impl Resolver {
     }
 
     /// Adds extra yt-dlp arguments used for every resolve request.
-    /// Adds extra yt-dlp arguments used for every resolve request.
     pub fn with_args(mut self, args: Vec<String>) -> Self {
         self.args = args.into_iter().filter(|arg| !arg.trim().is_empty()).collect();
-        self
-    }
-
-    /// Adds extra yt-dlp arguments used for the URLs of one service.
-    ///
-    /// The arguments are added to the request of every URL that belongs
-    /// to the service, so a source specific argument never reaches the
-    /// extractor of another source.
-    pub fn with_service_args(mut self, service: Service, args: Vec<String>) -> Self {
-        let args = args.into_iter().filter(|arg| !arg.trim().is_empty()).collect();
-        self.service_args.insert(service, args);
         self
     }
 
@@ -199,18 +185,13 @@ impl Resolver {
     /// The arguments a request for `url` is made with.
     ///
     /// The general arguments come first, then the site arguments whose
-    /// pattern matches, then the ones of the service the URL belongs to.
+    /// pattern matches.
     fn args_for(&self, url: &str) -> Vec<String> {
         let mut args = self.args.clone();
         for (pattern, extra) in &self.site_args {
             if pattern.is_match(url) {
                 args.extend(extra.iter().cloned());
             }
-        }
-        if let Some(service) = Service::from_url(url)
-            && let Some(extra) = self.service_args.get(&service)
-        {
-            args.extend(extra.iter().cloned());
         }
         args
     }
@@ -354,7 +335,6 @@ pub fn parse_catalog(json: &str) -> Result<MediaSource, Error> {
 #[cfg(test)]
 mod tests {
     use super::{Error, Resolver, map_tool_error};
-    use media_model::Service;
 
     fn resolver() -> Resolver {
         let tool = ytdlp_tool::YtDlp::new(
@@ -362,22 +342,6 @@ mod tests {
             ytdlp_tool::locate::ToolPaths::new(std::env::temp_dir().join("flatline-tests")),
         );
         Resolver::new(tool)
-    }
-
-    #[test]
-    fn the_arguments_of_a_service_only_reach_that_service() {
-        let resolver = resolver().with_args(vec!["--no-warnings".to_string()]).with_service_args(
-            Service::YouTube,
-            vec!["--add-header".to_string(), "X-Service: youtube".to_string()],
-        );
-
-        let youtube = resolver.args_for("https://www.youtube.com/watch?v=1");
-        assert_eq!(youtube[0], "--no-warnings");
-        assert_eq!(youtube[1], "--add-header");
-        assert_eq!(youtube[2], "X-Service: youtube");
-
-        let twitch = resolver.args_for("https://www.twitch.tv/videos/1");
-        assert_eq!(twitch, vec!["--no-warnings".to_string()]);
     }
 
     #[test]
@@ -400,16 +364,6 @@ mod tests {
             vec!["--no-warnings", "--add-header", "X=1"]
         );
         assert_eq!(resolver.args_for("https://example.org/video.mp4"), vec!["--no-warnings"]);
-    }
-
-    #[test]
-    fn a_url_without_a_service_keeps_the_general_arguments_only() {
-        let resolver = resolver().with_service_args(
-            Service::YouTube,
-            vec!["--add-header".to_string(), "X-Service: youtube".to_string()],
-        );
-
-        assert!(resolver.args_for("https://example.org/video.mp4").is_empty());
     }
 
     #[test]
