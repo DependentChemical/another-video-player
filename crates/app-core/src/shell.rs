@@ -17,7 +17,8 @@ use slint::winit_030::winit::platform::windows::WindowExtWindows;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Timer, TimerMode};
 use ui_kit::{
-    HistoryListEntry, PlayerUi, PlaylistListEntry, QueueListEntry, SourceLists, StatusKind,
+    HistoryListEntry, PlayerUi, PlaylistListEntry, QueueListEntry, SettingsRow, SourceLists,
+    StatusKind,
 };
 
 use crate::app::{App, Message, RetryKind};
@@ -581,6 +582,106 @@ impl Shell {
             let ui_for_history = Rc::clone(&ui);
             ui.on_history_requested(move || {
                 show_history(&app, &ui_for_history);
+            });
+        }
+        // Generated settings dialog backed by `settings.json`.
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_user_settings_requested(move || {
+                show_user_settings(&app, &ui_for_settings);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_set_boolean(move |id, value| {
+                let result = app.stage_user_setting_boolean(id.as_str(), value);
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_set_integer(move |id, value| {
+                let result = app.stage_user_setting_integer(id.as_str(), i64::from(value));
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_set_string(move |id, value| {
+                let result = app.stage_user_setting_string(id.as_str(), value.as_str());
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_set_select(move |id, value| {
+                let result = app.stage_user_setting_select(id.as_str(), value.as_str());
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_add_entry(move |list_pointer| {
+                let result = app.stage_user_setting_entry_add(list_pointer.as_str());
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_remove_entry(move |list_pointer, key| {
+                let result =
+                    app.stage_user_setting_entry_remove(list_pointer.as_str(), key.as_str());
+                settings_edit_done(&app, &ui_for_settings, result);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_save_requested(move || {
+                match app.save_user_settings() {
+                    Ok(()) => {}
+                    Err(error) => {
+                        app_logging::warning(format!("the settings could not be saved: {error}"));
+                        ui_for_settings.show_toast("The settings could not be saved");
+                    }
+                }
+                refresh_user_settings(&app, &ui_for_settings);
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_keep_changes(move || match app.save_user_settings() {
+                Ok(()) => {
+                    ui_for_settings.close_user_settings();
+                    app.close_user_settings_editor();
+                }
+                Err(error) => {
+                    app_logging::warning(format!("the settings could not be saved: {error}"));
+                    ui_for_settings.show_toast("The settings could not be saved");
+                    refresh_user_settings(&app, &ui_for_settings);
+                }
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            let ui_for_settings = Rc::clone(&ui);
+            ui.on_settings_discard_changes(move || {
+                app.discard_and_close_user_settings();
+                ui_for_settings.close_user_settings();
+            });
+        }
+        {
+            let app = Arc::clone(&app);
+            ui.on_user_settings_dismissed(move || {
+                app.close_user_settings_editor();
             });
         }
         {
@@ -1167,6 +1268,70 @@ fn history_list(app: &App) -> Vec<HistoryListEntry> {
         .collect()
 }
 
+fn user_settings_rows(app: &App) -> Vec<SettingsRow> {
+    app.user_settings_rows()
+        .into_iter()
+        .map(|row| SettingsRow {
+            id: row.id.into(),
+            kind: row.kind.into(),
+            display_name: row.display_name.into(),
+            description: row.description.into(),
+            depth: slint_int(i64::from(row.depth)),
+            value_bool: row.value_bool,
+            value_int: slint_int(row.value_int),
+            value_string: row.value_string.into(),
+            has_minimum: row.has_minimum,
+            minimum: slint_int(row.minimum),
+            has_maximum: row.has_maximum,
+            maximum: slint_int(row.maximum),
+            options: slint::ModelRc::new(slint::VecModel::from(
+                row.options.into_iter().map(slint::SharedString::from).collect::<Vec<_>>(),
+            )),
+            removable: row.removable,
+            can_add: row.can_add,
+            key: row.key.into(),
+            container_path: row.container_path.into(),
+        })
+        .collect()
+}
+
+fn slint_int(value: i64) -> i32 {
+    match i32::try_from(value) {
+        Ok(value) => value,
+        Err(_) if value < 0 => i32::MIN,
+        Err(_) => i32::MAX,
+    }
+}
+
+fn show_user_settings(app: &App, ui: &PlayerUi) {
+    match app.begin_user_settings() {
+        Ok(()) => {}
+        Err(error) => {
+            app_logging::warning(format!("the settings could not be opened: {error}"));
+            ui.show_toast("The settings could not be opened");
+        }
+    }
+    let settings_path = app.settings_path().display().to_string();
+    ui.show_user_settings(&user_settings_rows(app), &settings_path);
+    ui.set_user_settings_dirty(app.user_settings_dirty());
+}
+
+fn refresh_user_settings(app: &App, ui: &PlayerUi) {
+    ui.refresh_user_settings(&user_settings_rows(app));
+    ui.set_user_settings_dirty(app.user_settings_dirty());
+}
+
+fn settings_edit_done(app: &App, ui: &PlayerUi, result: Result<(), crate::app::Error>) {
+    match result {
+        Ok(()) => {}
+        Err(error) => {
+            app_logging::warning(format!("the setting could not be saved: {error}"));
+            ui.show_toast("The setting could not be saved");
+        }
+    }
+    refresh_user_settings(app, ui);
+}
+
 fn show_history(app: &App, ui: &PlayerUi) {
     ui.set_playlists(&playlist_list(app));
     ui.show_history(&history_list(app));
@@ -1252,8 +1417,19 @@ fn show_browsed_playlist(
     );
 }
 
+/// Copies the id of the browsed playlist, releasing the borrow before it
+/// returns.
+///
+/// Callers must never hold a `browsed.borrow()` across code that writes the
+/// browsed playlist: `show_browsed_playlist` borrows it mutably, so an `if let
+/// Some(..) = browsed.borrow().clone()` would keep the read borrow alive for
+/// the whole branch and panic with `already borrowed`.
+fn browsed_playlist_id(browsed: &Rc<RefCell<Option<String>>>) -> Option<String> {
+    browsed.borrow().clone()
+}
+
 fn refresh_queue_dialog(app: &App, ui: &PlayerUi, browsed: &Rc<RefCell<Option<String>>>) {
-    if let Some(playlist_id) = browsed.borrow().clone() {
+    if let Some(playlist_id) = browsed_playlist_id(browsed) {
         show_browsed_playlist(app, ui, browsed, playlist_id.as_str());
     } else {
         show_active_queue(app, ui);
@@ -1318,7 +1494,7 @@ fn playlist_action(
 ) {
     match action {
         PlaylistIntent::AddEntry(entry_id) => {
-            let added = if let Some(source) = browsed.borrow().clone() {
+            let added = if let Some(source) = browsed_playlist_id(browsed) {
                 app.add_playlist_entry_to_playlist(&source, entry_id, playlist_id)
             } else {
                 app.add_entry_to_playlist(entry_id, playlist_id)
@@ -1339,7 +1515,7 @@ fn playlist_action(
             ui.set_playlists(&playlist_list(app));
         }
         PlaylistIntent::MoveEntry(entry_id) => {
-            let moved = if let Some(source) = browsed.borrow().clone() {
+            let moved = if let Some(source) = browsed_playlist_id(browsed) {
                 app.move_playlist_entry_to_playlist(&source, entry_id, playlist_id)
             } else {
                 app.move_entry_to_playlist(entry_id, playlist_id)
@@ -1804,10 +1980,23 @@ impl std::error::Error for Error {}
 #[cfg(test)]
 mod tests {
     use super::{
-        player_to_slider_volume, playlist_order, playlist_sort, requested_url,
+        browsed_playlist_id, player_to_slider_volume, playlist_order, playlist_sort, requested_url,
         slider_to_player_volume, slider_volume_changed, toggle_mute,
     };
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    #[test]
+    fn a_browsed_playlist_is_copied_before_it_is_refreshed() {
+        // Refreshing a browsed playlist reads its id and then writes it back.
+        // The read must not survive into the write, or the RefCell panics with
+        // `already borrowed` and the player dies right after the edit.
+        let browsed = Rc::new(RefCell::new(Some("playlist-a".to_string())));
+        if let Some(playlist_id) = browsed_playlist_id(&browsed) {
+            *browsed.borrow_mut() = Some(playlist_id);
+        }
+        assert_eq!(browsed.borrow().as_deref(), Some("playlist-a"));
+    }
 
     #[test]
     fn the_order_survives_the_way_from_the_interface_to_the_library() {

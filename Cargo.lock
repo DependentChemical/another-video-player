@@ -263,7 +263,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-core"
-version = "0.4.107"
+version = "0.4.114"
 dependencies = [
  "app-logging",
  "image",
@@ -3113,6 +3113,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "i-slint-backend-testing"
+version = "1.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01943d6c5ea5bc913d497bdaa423c309e7627afff47a6794bfd13be5c564209f"
+dependencies = [
+ "cfg_aliases",
+ "i-slint-common",
+ "i-slint-core",
+ "vtable",
+]
+
+[[package]]
 name = "i-slint-backend-winit"
 version = "1.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4147,7 +4159,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "library"
-version = "0.4.91"
+version = "0.4.92"
 dependencies = [
  "app-logging",
  "database",
@@ -6587,6 +6599,8 @@ version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap 2.14.2",
  "itoa",
  "memchr",
  "serde",
@@ -6699,7 +6713,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.4.82"
+version = "0.4.85"
 dependencies = [
  "media-model",
  "regex",
@@ -8234,10 +8248,11 @@ dependencies = [
 
 [[package]]
 name = "ui-kit"
-version = "0.4.94"
+version = "0.4.100"
 dependencies = [
  "arboard",
  "chrono",
+ "i-slint-backend-testing",
  "slint",
  "slint-build",
  "ttf-parser",

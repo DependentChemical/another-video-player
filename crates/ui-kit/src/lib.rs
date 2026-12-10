@@ -889,6 +889,30 @@ impl PlayerUi {
         self.window.set_playlists_open(true);
     }
 
+    /// Opens the generated settings dialog with `rows`, pointing at
+    /// `settings_path`, and shows the `settings.json` file being edited.
+    pub fn show_user_settings(&self, rows: &[SettingsRow], settings_path: &str) {
+        self.window.set_settings_rows(slint::ModelRc::new(slint::VecModel::from(rows.to_vec())));
+        self.window.set_settings_path(settings_path.into());
+        self.window.set_user_settings_open(true);
+    }
+
+    /// Replaces the generated settings dialog's rendered rows.
+    pub fn refresh_user_settings(&self, rows: &[SettingsRow]) {
+        self.window.set_settings_rows(slint::ModelRc::new(slint::VecModel::from(rows.to_vec())));
+    }
+
+    /// Whether the generated settings dialog has unsaved changes.
+    pub fn set_user_settings_dirty(&self, dirty: bool) {
+        self.window.set_settings_dirty(dirty);
+    }
+
+    /// Closes the generated settings dialog.
+    pub fn close_user_settings(&self) {
+        self.window.set_user_settings_open(false);
+        self.window.set_settings_dirty(false);
+    }
+
     /// The order the playlist list is shown in.
     pub fn set_playlist_sort(&self, sort: PlaylistSort) {
         self.window.set_playlist_sort(sort.as_str().into());
@@ -1280,6 +1304,64 @@ impl PlayerUi {
     /// Called when the user asks for the active queue.
     pub fn on_queue_requested(&self, handler: impl Fn() + 'static) {
         self.window.on_queue_requested(handler);
+    }
+
+    /// Registers a handler for the Settings entry at the bottom of the sidebar.
+    pub fn on_user_settings_requested(&self, handler: impl Fn() + 'static) {
+        self.window.on_user_settings_requested(handler);
+    }
+
+    /// Registers a handler for boolean settings edits.
+    pub fn on_settings_set_boolean(&self, handler: impl Fn(String, bool) + 'static) {
+        self.window.on_settings_set_boolean(move |id, value| handler(id.to_string(), value));
+    }
+
+    /// Registers a handler for integer settings edits.
+    pub fn on_settings_set_integer(&self, handler: impl Fn(String, i32) + 'static) {
+        self.window.on_settings_set_integer(move |id, value| handler(id.to_string(), value));
+    }
+
+    /// Registers a handler for string settings edits.
+    pub fn on_settings_set_string(&self, handler: impl Fn(String, String) + 'static) {
+        self.window
+            .on_settings_set_string(move |id, value| handler(id.to_string(), value.to_string()));
+    }
+
+    /// Registers a handler for select settings edits.
+    pub fn on_settings_set_select(&self, handler: impl Fn(String, String) + 'static) {
+        self.window
+            .on_settings_set_select(move |id, value| handler(id.to_string(), value.to_string()));
+    }
+
+    /// Registers a handler for adding a spawnable settings entry.
+    pub fn on_settings_add_entry(&self, handler: impl Fn(String) + 'static) {
+        self.window.on_settings_add_entry(move |id| handler(id.to_string()));
+    }
+
+    /// Registers a handler for removing a spawnable settings entry.
+    pub fn on_settings_remove_entry(&self, handler: impl Fn(String, String) + 'static) {
+        self.window
+            .on_settings_remove_entry(move |id, key| handler(id.to_string(), key.to_string()));
+    }
+
+    /// Registers a handler for saving without closing.
+    pub fn on_settings_save_requested(&self, handler: impl Fn() + 'static) {
+        self.window.on_settings_save_requested(handler);
+    }
+
+    /// Registers a handler for saving changes and closing.
+    pub fn on_settings_keep_changes(&self, handler: impl Fn() + 'static) {
+        self.window.on_settings_keep_changes(handler);
+    }
+
+    /// Registers a handler for discarding changes and closing.
+    pub fn on_settings_discard_changes(&self, handler: impl Fn() + 'static) {
+        self.window.on_settings_discard_changes(handler);
+    }
+
+    /// Registers a handler for ordinary dismissal after unsaved checks.
+    pub fn on_user_settings_dismissed(&self, handler: impl Fn() + 'static) {
+        self.window.on_user_settings_dismissed(handler);
     }
 
     /// Called when the user asks for the playback history.
@@ -1821,5 +1903,88 @@ mod tests {
             let script = slint::fontique_011::fontique::Script::from_bytes(*tag);
             assert!(scripts.contains(&script), "script {tag:?} has no math fallback");
         }
+    }
+
+    #[test]
+    fn input_bar_allows_selecting_part_of_its_text() {
+        i_slint_backend_testing::init_no_event_loop();
+
+        slint::slint! {
+            import { InputBar } from "../ui/slint-ui/input_bar.slint";
+
+            export component InputBarTest inherits Window {
+                in-out property <string> text;
+                out property <bool> has-selection: field.has-selection;
+
+                width: 200px;
+                height: 32px;
+                field := InputBar {
+                    width: 100%;
+                    height: 100%;
+                    text <=> root.text;
+                }
+            }
+        }
+
+        let input = InputBarTest::new().expect("input bar can be created");
+        input.set_text("hello world".into());
+        input.show().expect("input bar can be shown");
+
+        let window = input.window();
+        let y = 5.0;
+        let start_x = 9.0;
+        let end_x = 80.0;
+        window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(start_x, y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+        window.dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(end_x, y),
+        });
+        window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(end_x, y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+
+        assert!(input.get_has_selection());
+    }
+
+    #[test]
+    fn context_menu_opens_rendered_items_in_an_unclipped_popup() {
+        i_slint_backend_testing::init_no_event_loop();
+
+        slint::slint! {
+            import { ContextMenu } from "../ui/slint-ui/context-menu.slint";
+
+            export component ContextMenuTest inherits Window {
+                out property <bool> menu-is-open: menu-popup.menu-is-open;
+
+                width: 240px;
+                height: 240px;
+                clipped := Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    clip: true;
+
+                    menu-popup := ContextMenu {
+                        items: [
+                            { title: "Copy", glyph: "\u{e14d}", enabled: false },
+                            { title: "Paste", glyph: "\u{e14f}", enabled: true },
+                            { title: "Select All", glyph: "\u{e162}", enabled: true },
+                        ];
+                    }
+                }
+
+                public function open-menu() {
+                    menu-popup.show-at(8px, 40px);
+                }
+            }
+        }
+
+        let menu = ContextMenuTest::new().expect("context menu can be created");
+        menu.show().expect("context menu can be shown");
+        menu.invoke_open_menu();
+
+        assert!(menu.get_menu_is_open());
     }
 }

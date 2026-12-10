@@ -1,0 +1,213 @@
+import { Theme } from "../theme.slint";
+import { ContextMenu } from "context-menu.slint";
+
+// Single-line input shared by every text field in Flatline.
+//
+// The inner field can grow wider than the visible bar; it scrolls
+// horizontally as the cursor moves and as text is edited. Right-click opens
+// copy, paste and select-all actions. Size, placeholder, font, margin and border
+// are caller-adjustable; all other behavior stays shared.
+export component InputBar inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <length> font-size: 13px;
+    in property <color> text-color: Theme.fg;
+    in property <color> placeholder-color: Theme.muted;
+    in property <int> font-weight;
+    in property <string> font-family;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <bool> enabled: true;
+    in property <bool> read-only: false;
+    in property <length> margin: 8px;
+    in property <brush> idle-border-color: Theme.border;
+    in property <brush> background-color: Theme.elevated;
+    in property <brush> focused-border-color: Theme.accent;
+    in property <InputMethodHints> input-method-hints;
+    in property <InputType> input-type;
+    callback accepted();
+    callback edited();
+    callback key-pressed(event: KeyEvent) -> EventResult;
+    callback key-released(event: KeyEvent) -> EventResult;
+    callback pointer-activity();
+
+    out property <bool> has-focus: input.has-focus;
+    out property <bool> has-selection;
+
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.has-focus ? root.focused-border-color : root.idle-border-color;
+    background: root.background-color;
+    clip: true;
+    forward-focus: input;
+
+    // Deselect compatibility name used by callers that only want to leave
+    // the field without changing its contents.
+    public function blur() {
+        input.clear-focus();
+        root.has-selection = false;
+    }
+
+    public function clear-selection() {
+        input.clear-selection();
+        root.has-selection = false;
+    }
+
+    public function set-selection-offsets(anchor: int, focus: int) {
+        input.set-selection-offsets(anchor, focus);
+        root.has-selection = anchor != focus;
+    }
+
+    public function select-all() {
+        input.select-all();
+        root.has-selection = root.text != "";
+    }
+
+    public function copy() {
+        input.copy();
+    }
+
+    public function cut() {
+        input.cut();
+    }
+
+    public function paste() {
+        input.paste();
+    }
+
+    public function undo() {
+        input.undo();
+    }
+
+    public function redo() {
+        input.redo();
+    }
+
+    public function set-text(value: string) {
+        root.text = value;
+        root.has-selection = false;
+    }
+
+    function sync-selection() {
+        root.has-selection =
+            input.anchor-position-byte-offset != input.cursor-position-byte-offset;
+    }
+
+    scroll-viewport := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+        clip: true;
+
+        placeholder := Text {
+            x: root.margin;
+            y: (scroll-viewport.height - placeholder.preferred-height) / 2;
+            width: max(0px, scroll-viewport.width - root.margin * 2);
+            height: placeholder.preferred-height;
+            text: root.placeholder-text;
+            color: root.placeholder-color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            font-family: root.font-family;
+            vertical-alignment: center;
+            horizontal-alignment: root.horizontal-alignment;
+            visible: root.text == "" && input.preedit-text == "";
+            // Keep placeholder layout stable; it is hidden whenever text is
+            // present, including during preedit.
+        }
+
+        trigger := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            enabled: root.enabled;
+
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down
+                    && event.button == PointerEventButton.right
+                    && root.enabled {
+                    root.sync-selection();
+                    menu-popup.show-at(
+                        trigger.absolute-position.x - root.absolute-position.x + trigger.mouse-x,
+                        trigger.absolute-position.y - root.absolute-position.y + trigger.mouse-y
+                    );
+                    return EventResult.accept;
+                }
+                return EventResult.reject;
+            }
+
+            input := TextInput {
+                // Same horizontal auto-scroll used by Slint's LineEdit:
+                // `computed-x` follows the cursor and the field grows to its
+                // preferred text width, then shifts only as needed.
+                property <length> computed-x;
+                x: min(root.margin, max(parent.width - self.width - self.text-cursor-width - root.margin, self.computed-x));
+                width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                height: parent.height;
+                horizontal-stretch: 0;
+                vertical-alignment: center;
+                single-line: true;
+                text <=> root.text;
+                color: root.text-color;
+                font-size: root.font-size;
+                font-weight: root.font-weight;
+                font-family: root.font-family;
+                horizontal-alignment: root.horizontal-alignment;
+                enabled: root.enabled;
+                read-only: root.read-only;
+                input-method-hints: root.input-method-hints;
+                input-type: root.input-type;
+                accessible-role: none;
+
+                cursor-position-changed(cursor-position) => {
+                    root.sync-selection();
+                    if cursor-position.x + self.computed-x < root.margin {
+                        self.computed-x = - cursor-position.x + root.margin;
+                    } else if cursor-position.x + self.computed-x > parent.width - root.margin - self.text-cursor-width {
+                        self.computed-x = parent.width - cursor-position.x - root.margin - self.text-cursor-width;
+                    }
+                }
+
+                accepted => { root.accepted(); }
+
+                edited => { root.edited(); }
+
+                key-pressed(event) => {
+                    root.pointer-activity();
+                    root.key-pressed(event)
+                }
+
+                key-released(event) => { root.key-released(event) }
+            }
+
+        }
+    }
+
+    menu-popup := ContextMenu {
+        items: [
+            {
+                title: @tr("Copy"),
+                glyph: "\u{e14d}",
+                enabled: root.enabled && root.has-selection,
+            },
+            {
+                title: @tr("Paste"),
+                glyph: "\u{e14f}",
+                enabled: root.enabled && !root.read-only,
+            },
+            {
+                title: @tr("Select All"),
+                glyph: "\u{e162}",
+                enabled: root.enabled && root.text != "",
+            },
+        ];
+        item-activated(index) => {
+            if index == 0 {
+                input.copy();
+            } else if index == 1 {
+                input.paste();
+            } else if index == 2 {
+                input.select-all();
+            }
+            root.sync-selection();
+        }
+    }
+}

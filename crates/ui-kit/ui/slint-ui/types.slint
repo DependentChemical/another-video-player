@@ -58,6 +58,45 @@ export struct HistoryItem {
     date-label: string,
 }
 
+/// One generated row of the settings dialog.
+export struct SettingsRow {
+    /// JSON pointer to the value location, or to a container for headings.
+    id: string,
+    /// Which control renders: section, group, boolean, integer, string,
+    /// select, spawnable or entry.
+    kind: string,
+    /// Human-readable label.
+    display-name: string,
+    /// Optional explanation.
+    description: string,
+    /// Nesting depth.
+    depth: int,
+    /// Current boolean value.
+    value-bool: bool,
+    /// Current integer value.
+    value-int: int,
+    /// Current string value.
+    value-string: string,
+    /// Whether `minimum` applies.
+    has-minimum: bool,
+    /// Inclusive lower bound.
+    minimum: int,
+    /// Whether `maximum` applies.
+    has-maximum: bool,
+    /// Inclusive upper bound.
+    maximum: int,
+    /// Allowed values for select controls.
+    options: [string],
+    /// Whether an entry can be removed.
+    removable: bool,
+    /// Whether a spawnable container accepts new entries.
+    can-add: bool,
+    /// Key inside the `main-list`, for entries.
+    key: string,
+    /// JSON pointer to the `main-list`, for spawnable and entry rows.
+    container-path: string,
+}
+
 /// One playlist in the playlist list and every playlist picker.
 export struct PlaylistItem {
     /// The stable id handed back when the playlist is picked.

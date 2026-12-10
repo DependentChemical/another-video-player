@@ -70,6 +70,8 @@ const REQUIRED_GLYPHS: &[(&str, u32)] = &[
     ("arrow_forward", 0xe5c8),
     ("more_vert", 0xe5d4),
     ("content_copy", 0xe14d),
+    ("content_paste", 0xe14f),
+    ("select_all", 0xe162),
     ("delete", 0xe872),
     ("sort", 0xe164),
     ("sort_by_alpha", 0xe053),

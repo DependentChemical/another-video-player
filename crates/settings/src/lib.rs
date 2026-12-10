@@ -5,6 +5,8 @@
 //! This crate owns configuration parsing and turns a media catalog plus a URL
 //! into a stream preference. It depends only on the shared media vocabulary.
 
+pub mod form;
+
 use std::path::Path;
 
 use media_model::{AudioStream, MediaSource, Quality, VideoStream};

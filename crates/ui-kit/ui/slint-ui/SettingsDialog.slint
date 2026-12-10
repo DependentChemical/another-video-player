@@ -1,0 +1,532 @@
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { CloseButton, FlatButton } from "../widgets.slint";
+import { SettingsRow } from "types.slint";
+import { InputBar } from "input_bar.slint";
+
+// A toggle button rendered for boolean settings.
+component SettingsToggle inherits Rectangle {
+    in property <bool> checked: false;
+    callback toggled(bool);
+
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    background: checked ? Theme.accent : Theme.border;
+
+    private property <length> knob-inset: 3px;
+
+    knob := Rectangle {
+        x: checked ? parent.width - self.width - knob-inset : knob-inset;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: Theme.fg;
+    }
+
+    touch := TouchArea {
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+// One generated settings row.
+component SettingsRowView inherits VerticalLayout {
+    in property <SettingsRow> settings-row;
+    callback set-boolean(string, bool);
+    callback set-integer(string, int);
+    callback set-string(string, string);
+    callback set-select(string, string);
+    callback add-entry(string);
+    callback remove-entry(string, string);
+
+    spacing: 4px;
+
+    if settings-row.kind == "section": VerticalLayout {
+        spacing: 4px;
+        height: 30px;
+        padding-top: 8px;
+
+        Text {
+            text: settings-row.display-name;
+            color: Theme.accent;
+            font-size: 13px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+    if settings-row.kind == "group": HorizontalLayout {
+        height: 24px;
+        padding-left: settings-row.depth * 8px;
+
+        VerticalLayout {
+            spacing: 1px;
+            Text {
+                text: settings-row.display-name;
+                color: Theme.fg;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            if settings-row.description != "": Text {
+                text: settings-row.description;
+                color: Theme.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
+    }
+    if settings-row.kind == "boolean": Rectangle {
+        height: 40px;
+        border-radius: 8px;
+        background: Theme.elevated;
+
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: 8px + settings-row.depth * 8px;
+            spacing: 10px;
+            cross-axis-alignment: center;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 1px;
+
+                Text {
+                    text: settings-row.display-name;
+                    color: Theme.fg;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if settings-row.description != "": Text {
+                    text: settings-row.description;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    max-lines: 1;
+                    overflow: elide;
+                }
+            }
+
+            SettingsToggle {
+                checked: settings-row.value-bool;
+                toggled(value) => { root.set-boolean(settings-row.id, value); }
+            }
+        }
+    }
+    if settings-row.kind == "integer": Rectangle {
+        height: 44px;
+        border-radius: 8px;
+        background: Theme.elevated;
+
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: 8px + settings-row.depth * 8px;
+            spacing: 10px;
+            cross-axis-alignment: center;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 1px;
+
+                Text {
+                    text: settings-row.display-name;
+                    color: Theme.fg;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if settings-row.description != "": Text {
+                    text: settings-row.description;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    max-lines: 1;
+                    overflow: elide;
+                }
+            }
+
+            InputBar {
+                width: 110px;
+                height: 30px;
+                margin: 6px;
+                font-size: 12px;
+                text: settings-row.value-int + "";
+                background-color: Theme.panel;
+                edited => {
+                    if self.text.is-float() {
+                        let parsed = Math.round(self.text.to-float());
+                        let clamped-min = settings-row.has-minimum
+                            ? Math.max(settings-row.minimum, parsed)
+                            : parsed;
+                        let clamped = settings-row.has-maximum
+                            ? Math.min(settings-row.maximum, clamped-min)
+                            : clamped-min;
+                        root.set-integer(settings-row.id, clamped);
+                    }
+                }
+            }
+        }
+    }
+    if settings-row.kind == "string": Rectangle {
+        height: 44px;
+        border-radius: 8px;
+        background: Theme.elevated;
+
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: 8px + settings-row.depth * 8px;
+            spacing: 10px;
+            cross-axis-alignment: center;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 1px;
+
+                Text {
+                    text: settings-row.display-name;
+                    color: Theme.fg;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if settings-row.description != "": Text {
+                    text: settings-row.description;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    max-lines: 1;
+                    overflow: elide;
+                }
+            }
+
+            InputBar {
+                width: 160px;
+                height: 30px;
+                margin: 6px;
+                font-size: 12px;
+                text: settings-row.value-string;
+                background-color: Theme.panel;
+                edited => { root.set-string(settings-row.id, self.text); }
+            }
+        }
+    }
+    if settings-row.kind == "select": Rectangle {
+        height: 44px;
+        border-radius: 8px;
+        background: Theme.elevated;
+
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: 8px + settings-row.depth * 8px;
+            spacing: 10px;
+            cross-axis-alignment: center;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 1px;
+
+                Text {
+                    text: settings-row.display-name;
+                    color: Theme.fg;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if settings-row.description != "": Text {
+                    text: settings-row.description;
+                    color: Theme.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    max-lines: 1;
+                    overflow: elide;
+                }
+            }
+
+            ComboBox {
+                width: 160px;
+                model: settings-row.options;
+                current-value: settings-row.value-string;
+                selected(value) => { root.set-select(settings-row.id, value); }
+            }
+        }
+    }
+    if settings-row.kind == "spawnable": HorizontalLayout {
+        height: 36px;
+        padding-left: settings-row.depth * 8px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+
+        Text {
+            text: settings-row.display-name;
+            color: Theme.fg;
+            font-size: 13px;
+            font-weight: 600;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+
+        FlatButton {
+            width: 90px;
+            height: 30px;
+            label: "Add";
+            clicked => { root.add-entry(settings-row.id); }
+        }
+    }
+    if settings-row.kind == "entry": HorizontalLayout {
+        height: 30px;
+        padding-left: 8px + settings-row.depth * 8px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+
+        Text {
+            text: settings-row.display-name;
+            color: Theme.fg;
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if settings-row.removable: FlatButton {
+            width: 90px;
+            height: 28px;
+            label: "Remove";
+            clicked => { root.remove-entry(settings-row.container-path, settings-row.key); }
+        }
+    }
+}
+
+// A generated form built from `settings.json`.
+//
+// The host supplies one flat row per control, heading, group and spawnable
+// entry; which controls exist comes from the bundled document, not from
+// this component. Adding a new `type` in `settings.json` only needs a new
+// rendered kind here.
+export component SettingsDialog inherits Rectangle {
+    in-out property <bool> open: false;
+    in property <[SettingsRow]> rows: [];
+    in property <bool> dirty: false;
+    in property <string> title: "Settings";
+    in property <string> settings-path: "";
+    private property <bool> confirm-close-open: false;
+    callback set-boolean(string, bool);
+    callback set-integer(string, int);
+    callback set-string(string, string);
+    callback set-select(string, string);
+    callback add-entry(string);
+    callback remove-entry(string, string);
+    callback save-requested();
+    callback keep-changes();
+    callback discard-changes();
+    callback dismissed();
+
+    function request-close() {
+        if root.confirm-close-open {
+            return;
+        }
+        if root.dirty {
+            root.confirm-close-open = true;
+            return;
+        }
+        root.open = false;
+        root.dismissed();
+    }
+
+    changed open => {
+        if !root.open {
+            root.confirm-close-open = false;
+        }
+    }
+
+    changed dirty => {
+        if !root.dirty {
+            root.confirm-close-open = false;
+        }
+    }
+
+    background: #00000088;
+
+    TouchArea {
+        clicked => { root.request-close(); }
+    }
+
+    panel := Rectangle {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: min(root.width - 40px, 560px);
+        height: min(root.height - 40px, 560px);
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.panel;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #000000c0;
+
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+
+                    Text {
+                        text: root.title;
+                        color: Theme.fg;
+                        font-size: 18px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    if root.settings-path != "": Text {
+                        text: root.settings-path;
+                        color: Theme.muted;
+                        font-size: 11px;
+                        wrap: no-wrap;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+
+                CloseButton {
+                    clicked => { root.request-close(); }
+                }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                vertical-scrollbar-policy: as-needed;
+                horizontal-scrollbar-policy: always-off;
+
+                VerticalLayout {
+                    spacing: 6px;
+                    padding-right: 12px;
+
+                    for row in root.rows: SettingsRowView {
+                        settings-row: row;
+                        set-boolean(id, value) => { root.set-boolean(id, value); }
+                        set-integer(id, value) => { root.set-integer(id, value); }
+                        set-string(id, value) => { root.set-string(id, value); }
+                        set-select(id, value) => { root.set-select(id, value); }
+                        add-entry(id) => { root.add-entry(id); }
+                        remove-entry(container-path, key) => { root.remove-entry(container-path, key); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+
+                FlatButton {
+                    width: 90px;
+                    height: 34px;
+                    label: "Close";
+                    clicked => { root.request-close(); }
+                }
+
+                FlatButton {
+                    width: 100px;
+                    height: 34px;
+                    label: "Save";
+                    primary: true;
+                    enabled: root.dirty;
+                    clicked => { root.save-requested(); }
+                }
+            }
+        }
+
+        if root.confirm-close-open: Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: transparent;
+
+            TouchArea { }
+
+            confirmation-panel := Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: min(parent.width - 40px, 420px);
+                height: 190px;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.panel;
+                drop-shadow-blur: 18px;
+                drop-shadow-color: #000000c0;
+
+                TouchArea { }
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+
+                    Text {
+                        text: "Unsaved changes";
+                        color: Theme.fg;
+                        font-size: 17px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "Keep your changes, discard them, or continue editing?";
+                        color: Theme.muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                        vertical-stretch: 1;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+
+                        FlatButton {
+                            width: 100px;
+                            height: 32px;
+                            label: "Cancel";
+                            clicked => { root.confirm-close-open = false; }
+                        }
+
+                        FlatButton {
+                            width: 110px;
+                            height: 32px;
+                            label: "Discard changes";
+                            clicked => {
+                                root.confirm-close-open = false;
+                                root.discard-changes();
+                            }
+                        }
+
+                        FlatButton {
+                            width: 110px;
+                            height: 32px;
+                            label: "Keep changes";
+                            primary: true;
+                            clicked => {
+                                root.confirm-close-open = false;
+                                root.keep-changes();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

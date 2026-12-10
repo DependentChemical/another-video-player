@@ -651,7 +651,9 @@ export component QueueDialog inherits Rectangle {
                             for playlist in root.playlists: Rectangle {
                                 height: 40px;
                                 border-radius: 6px;
-                                background: picker-touch.has-hover && (!root.picker-moves || !playlist.active)
+                                background: picker-touch.has-hover
+                                    && playlist.id != root.browsed-playlist-id
+                                    && (!root.picker-moves || !playlist.active)
                                     ? Theme.elevated
                                     : transparent;
 
@@ -663,7 +665,9 @@ export component QueueDialog inherits Rectangle {
 
                                     Text {
                                         text: playlist.name;
-                                        color: root.picker-moves && playlist.active ? Theme.muted : Theme.fg;
+                                        color: playlist.id == root.browsed-playlist-id
+                                            || (root.picker-moves && playlist.active)
+                                            ? Theme.muted : Theme.fg;
                                         font-size: 13px;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
@@ -673,7 +677,8 @@ export component QueueDialog inherits Rectangle {
 
                                 picker-touch := TouchArea {
                                     clicked => {
-                                        if !root.picker-moves || !playlist.active {
+                                        if playlist.id != root.browsed-playlist-id
+                                            && (!root.picker-moves || !playlist.active) {
                                             root.picker-open = false;
                                             if root.picker-moves {
                                                 root.move-to-playlist(root.menu-entry-id, playlist.id);

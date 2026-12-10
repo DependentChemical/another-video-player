@@ -1,7 +1,7 @@
 [package]
 name = "ui-kit"
 description = "Slint component library for the Flatline player shell."
-version = "0.4.94"
+version = "0.4.100"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,3 +17,6 @@ chrono = "0.4"
 slint-build = { workspace = true }
 ttf-parser = { workspace = true }
 ureq = { workspace = true }
+
+[dev-dependencies]
+i-slint-backend-testing = "=1.18.1"
