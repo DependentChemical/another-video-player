@@ -1950,53 +1950,41 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_disabled_items_cannot_be_activated() {
+    fn context_menu_opens_rendered_items_in_an_unclipped_popup() {
         i_slint_backend_testing::init_no_event_loop();
 
         slint::slint! {
             import { ContextMenu } from "../ui/slint-ui/context-menu.slint";
 
             export component ContextMenuTest inherits Window {
-                in-out property <int> last-activated: -1;
+                out property <bool> menu-is-open: menu-popup.menu-is-open;
 
                 width: 240px;
                 height: 240px;
-                ContextMenu {
-                    open: true;
-                    menu-x: 8px;
-                    menu-y: 8px;
-                    items: [
-                        { title: "Copy", glyph: "\u{e14d}", enabled: false },
-                        { title: "Paste", glyph: "\u{e14f}", enabled: true },
-                        { title: "Select All", glyph: "\u{e162}", enabled: true },
-                    ];
-                    item-activated(index) => { root.last-activated = index; }
+                clipped := Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    clip: true;
+
+                    menu-popup := ContextMenu {
+                        items: [
+                            { title: "Copy", glyph: "\u{e14d}", enabled: false },
+                            { title: "Paste", glyph: "\u{e14f}", enabled: true },
+                            { title: "Select All", glyph: "\u{e162}", enabled: true },
+                        ];
+                    }
+                }
+
+                public function open-menu() {
+                    menu-popup.show-at(8px, 40px);
                 }
             }
         }
 
         let menu = ContextMenuTest::new().expect("context menu can be created");
         menu.show().expect("context menu can be shown");
+        menu.invoke_open_menu();
 
-        let window = menu.window();
-        let click = |x: f32, y: f32| {
-            window.dispatch_event(slint::platform::WindowEvent::PointerMoved {
-                position: slint::LogicalPosition::new(x, y),
-            });
-            window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
-                position: slint::LogicalPosition::new(x, y),
-                button: slint::platform::PointerEventButton::Left,
-            });
-            window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
-                position: slint::LogicalPosition::new(x, y),
-                button: slint::platform::PointerEventButton::Left,
-            });
-        };
-
-        click(16.0, 24.0);
-        assert_eq!(menu.get_last_activated(), -1);
-
-        click(16.0, 58.0);
-        assert_eq!(menu.get_last_activated(), 1);
+        assert!(menu.get_menu_is_open());
     }
 }

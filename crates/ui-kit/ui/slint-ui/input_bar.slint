@@ -33,10 +33,6 @@ export component InputBar inherits Rectangle {
     out property <bool> has-focus: input.has-focus;
     out property <bool> has-selection;
 
-    private property <bool> menu-open: false;
-    private property <length> menu-x: 0px;
-    private property <length> menu-y: 0px;
-
     border-radius: 6px;
     border-width: 1px;
     border-color: root.has-focus ? root.focused-border-color : root.idle-border-color;
@@ -129,9 +125,10 @@ export component InputBar inherits Rectangle {
                     && event.button == PointerEventButton.right
                     && root.enabled {
                     root.sync-selection();
-                    root.menu-x = trigger.absolute-position.x - root.absolute-position.x + trigger.mouse-x;
-                    root.menu-y = trigger.absolute-position.y - root.absolute-position.y + trigger.mouse-y;
-                    root.menu-open = true;
+                    menu-popup.show-at(
+                        trigger.absolute-position.x - root.absolute-position.x + trigger.mouse-x,
+                        trigger.absolute-position.y - root.absolute-position.y + trigger.mouse-y
+                    );
                     return EventResult.accept;
                 }
                 return EventResult.reject;
@@ -180,13 +177,11 @@ export component InputBar inherits Rectangle {
 
                 key-released(event) => { root.key-released(event) }
             }
+
         }
     }
 
-    ContextMenu {
-        open <=> root.menu-open;
-        menu-x: root.menu-x;
-        menu-y: root.menu-y;
+    menu-popup := ContextMenu {
         items: [
             {
                 title: @tr("Copy"),
@@ -214,6 +209,5 @@ export component InputBar inherits Rectangle {
             }
             root.sync-selection();
         }
-        dismissed => { root.menu-open = false; }
     }
 }
