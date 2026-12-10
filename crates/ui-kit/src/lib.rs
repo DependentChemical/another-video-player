@@ -1904,4 +1904,99 @@ mod tests {
             assert!(scripts.contains(&script), "script {tag:?} has no math fallback");
         }
     }
+
+    #[test]
+    fn input_bar_allows_selecting_part_of_its_text() {
+        i_slint_backend_testing::init_no_event_loop();
+
+        slint::slint! {
+            import { InputBar } from "../ui/slint-ui/input_bar.slint";
+
+            export component InputBarTest inherits Window {
+                in-out property <string> text;
+                out property <bool> has-selection: field.has-selection;
+
+                width: 200px;
+                height: 32px;
+                field := InputBar {
+                    width: 100%;
+                    height: 100%;
+                    text <=> root.text;
+                }
+            }
+        }
+
+        let input = InputBarTest::new().expect("input bar can be created");
+        input.set_text("hello world".into());
+        input.show().expect("input bar can be shown");
+
+        let window = input.window();
+        let y = 5.0;
+        let start_x = 9.0;
+        let end_x = 80.0;
+        window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(start_x, y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+        window.dispatch_event(slint::platform::WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(end_x, y),
+        });
+        window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(end_x, y),
+            button: slint::platform::PointerEventButton::Left,
+        });
+
+        assert!(input.get_has_selection());
+    }
+
+    #[test]
+    fn context_menu_disabled_items_cannot_be_activated() {
+        i_slint_backend_testing::init_no_event_loop();
+
+        slint::slint! {
+            import { ContextMenu } from "../ui/slint-ui/context-menu.slint";
+
+            export component ContextMenuTest inherits Window {
+                in-out property <int> last-activated: -1;
+
+                width: 240px;
+                height: 240px;
+                ContextMenu {
+                    open: true;
+                    menu-x: 8px;
+                    menu-y: 8px;
+                    items: [
+                        { title: "Copy", glyph: "\u{e14d}", enabled: false },
+                        { title: "Paste", glyph: "\u{e14f}", enabled: true },
+                        { title: "Select All", glyph: "\u{e162}", enabled: true },
+                    ];
+                    item-activated(index) => { root.last-activated = index; }
+                }
+            }
+        }
+
+        let menu = ContextMenuTest::new().expect("context menu can be created");
+        menu.show().expect("context menu can be shown");
+
+        let window = menu.window();
+        let click = |x: f32, y: f32| {
+            window.dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(x, y),
+            });
+            window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                position: slint::LogicalPosition::new(x, y),
+                button: slint::platform::PointerEventButton::Left,
+            });
+            window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                position: slint::LogicalPosition::new(x, y),
+                button: slint::platform::PointerEventButton::Left,
+            });
+        };
+
+        click(16.0, 24.0);
+        assert_eq!(menu.get_last_activated(), -1);
+
+        click(16.0, 58.0);
+        assert_eq!(menu.get_last_activated(), 1);
+    }
 }

@@ -1,10 +1,11 @@
 import { Theme } from "../theme.slint";
+import { ContextMenu } from "context-menu.slint";
 
 // Single-line input shared by every text field in Flatline.
 //
 // The inner field can grow wider than the visible bar; it scrolls
 // horizontally as the cursor moves and as text is edited. Right-click opens
-// clipboard and editing actions. Size, placeholder, font, margin and border
+// copy, paste and select-all actions. Size, placeholder, font, margin and border
 // are caller-adjustable; all other behavior stays shared.
 export component InputBar inherits Rectangle {
     in-out property <string> text: "";
@@ -21,8 +22,6 @@ export component InputBar inherits Rectangle {
     in property <brush> idle-border-color: Theme.border;
     in property <brush> background-color: Theme.elevated;
     in property <brush> focused-border-color: Theme.accent;
-    in property <brush> selection-background-color;
-    in property <brush> selection-foreground-color;
     in property <InputMethodHints> input-method-hints;
     in property <InputType> input-type;
     callback accepted();
@@ -33,6 +32,10 @@ export component InputBar inherits Rectangle {
 
     out property <bool> has-focus: input.has-focus;
     out property <bool> has-selection;
+
+    private property <bool> menu-open: false;
+    private property <length> menu-x: 0px;
+    private property <length> menu-y: 0px;
 
     border-radius: 6px;
     border-width: 1px;
@@ -88,6 +91,11 @@ export component InputBar inherits Rectangle {
         root.has-selection = false;
     }
 
+    function sync-selection() {
+        root.has-selection =
+            input.anchor-position-byte-offset != input.cursor-position-byte-offset;
+    }
+
     scroll-viewport := Rectangle {
         width: parent.width;
         height: parent.height;
@@ -111,53 +119,22 @@ export component InputBar inherits Rectangle {
             // present, including during preedit.
         }
 
-        ContextMenuArea {
-            enabled: root.enabled;
+        trigger := TouchArea {
             width: parent.width;
             height: parent.height;
+            enabled: root.enabled;
 
-            Menu {
-                if !root.read-only && root.enabled: MenuItem {
-                    title: @tr("Undo");
-                    activated => { input.undo(); }
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down
+                    && event.button == PointerEventButton.right
+                    && root.enabled {
+                    root.sync-selection();
+                    root.menu-x = trigger.absolute-position.x - root.absolute-position.x + trigger.mouse-x;
+                    root.menu-y = trigger.absolute-position.y - root.absolute-position.y + trigger.mouse-y;
+                    root.menu-open = true;
+                    return EventResult.accept;
                 }
-
-                if !root.read-only && root.enabled: MenuItem {
-                    title: @tr("Redo");
-                    activated => { input.redo(); }
-                }
-
-                if !root.read-only && root.enabled: MenuSeparator { }
-
-                MenuItem {
-                    title: @tr("Cut");
-                    enabled: !root.read-only && root.enabled && root.has-selection;
-                    activated => { input.cut(); }
-                }
-
-                MenuItem {
-                    title: @tr("Copy");
-                    // Copy is only offered when there is selected text.
-                    enabled: root.enabled && root.has-selection;
-                    activated => { input.copy(); }
-                }
-
-                MenuItem {
-                    title: @tr("Paste");
-                    enabled: !root.read-only && root.enabled;
-                    activated => { input.paste(); }
-                }
-
-                MenuItem {
-                    title: @tr("Select All");
-                    enabled: root.enabled && root.text != "";
-                    activated => { input.select-all(); }
-                }
-
-                if root.has-selection: MenuItem {
-                    title: @tr("Clear Selection");
-                    activated => { input.clear-selection(); }
-                }
+                return EventResult.reject;
             }
 
             input := TextInput {
@@ -181,13 +158,10 @@ export component InputBar inherits Rectangle {
                 read-only: root.read-only;
                 input-method-hints: root.input-method-hints;
                 input-type: root.input-type;
-                selection-background-color: root.selection-background-color;
-                selection-foreground-color: root.selection-foreground-color;
                 accessible-role: none;
 
                 cursor-position-changed(cursor-position) => {
-                    root.has-selection =
-                        input.anchor-position-byte-offset != input.cursor-position-byte-offset;
+                    root.sync-selection();
                     if cursor-position.x + self.computed-x < root.margin {
                         self.computed-x = - cursor-position.x + root.margin;
                     } else if cursor-position.x + self.computed-x > parent.width - root.margin - self.text-cursor-width {
@@ -207,5 +181,39 @@ export component InputBar inherits Rectangle {
                 key-released(event) => { root.key-released(event) }
             }
         }
+    }
+
+    ContextMenu {
+        open <=> root.menu-open;
+        menu-x: root.menu-x;
+        menu-y: root.menu-y;
+        items: [
+            {
+                title: @tr("Copy"),
+                glyph: "\u{e14d}",
+                enabled: root.enabled && root.has-selection,
+            },
+            {
+                title: @tr("Paste"),
+                glyph: "\u{e14f}",
+                enabled: root.enabled && !root.read-only,
+            },
+            {
+                title: @tr("Select All"),
+                glyph: "\u{e162}",
+                enabled: root.enabled && root.text != "",
+            },
+        ];
+        item-activated(index) => {
+            if index == 0 {
+                input.copy();
+            } else if index == 1 {
+                input.paste();
+            } else if index == 2 {
+                input.select-all();
+            }
+            root.sync-selection();
+        }
+        dismissed => { root.menu-open = false; }
     }
 }
