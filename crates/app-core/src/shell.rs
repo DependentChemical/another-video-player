@@ -1052,6 +1052,10 @@ fn requested_url(url: &str) -> Option<&str> {
     (!url.is_empty()).then_some(url)
 }
 
+fn should_reset_history_on_eof(eof_occurred: bool) -> bool {
+    !eof_occurred
+}
+
 /// Releases the URL bar when it holds nothing.
 ///
 /// An empty field that keeps the focus looks active and hides its
@@ -1823,6 +1827,12 @@ fn tick(
 
     let eof_pending = loading.observe_eof(app.engine().is_eof());
     if eof_pending {
+        // `keep-open` reaches EOF by `eof-reached` without emitting `EndFile::Eof`.
+        if should_reset_history_on_eof(eof_occurred)
+            && let Err(error) = app.reset_history_position()
+        {
+            app_logging::warning(format!("failed to reset history position: {error}"));
+        }
         // Completed video reset wins; no stale periodic/near-end write may follow.
         if app.advance_after_eof() {
             loading.parsing_next();
@@ -2083,5 +2093,11 @@ mod tests {
         };
         assert_eq!(super::source_quality_label(&sources, Some("v1"), Some("a1"), None), "1080p");
         assert_eq!(super::source_quality_label(&sources, None, Some("a1"), None), "128 kb/s");
+    }
+
+    #[test]
+    fn eof_reached_reset_runs_only_when_end_file_did_not_reset() {
+        assert!(super::should_reset_history_on_eof(false));
+        assert!(!super::should_reset_history_on_eof(true));
     }
 }
