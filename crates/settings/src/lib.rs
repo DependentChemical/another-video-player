@@ -101,7 +101,7 @@ impl Settings {
         Ok(Self { document })
     }
 
-    /// Returns the pre-buffer duration in seconds, or 10 as default.
+    /// Returns the pre-buffer duration in seconds, or 3 as default.
     /// Reads from "value" field first, falls back to "default" if invalid.
     pub fn pre_buffer_seconds(&self) -> PreBufferSeconds {
         let seconds = self
@@ -118,7 +118,7 @@ impl Settings {
                 // Fallback to default
                 self.document.pointer("/Player-Settings/Pre-Buffer/default").and_then(Value::as_u64)
             })
-            .unwrap_or(10) as u32;
+            .unwrap_or(3) as u32;
         PreBufferSeconds(seconds)
     }
 
@@ -686,6 +686,21 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn the_pre_buffer_defaults_to_three_seconds() {
+        // Three seconds starts playback about as fast as a browser does,
+        // while the cache keeps filling behind it; the bundled default and
+        // an explicit null value both land there.
+        let bundled = Settings::from_json(r#"{"Video-Settings":{}}"#).expect("settings parse");
+        assert_eq!(bundled.pre_buffer_seconds(), PreBufferSeconds(3));
+
+        let configured = Settings::from_json(
+            r#"{"Video-Settings":{},"Player-Settings":{"Pre-Buffer":{"default":10,"value":7}}}"#,
+        )
+        .expect("settings parse");
+        assert_eq!(configured.pre_buffer_seconds(), PreBufferSeconds(7));
     }
 
     #[test]

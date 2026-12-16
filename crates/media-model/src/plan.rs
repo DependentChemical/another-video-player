@@ -22,9 +22,11 @@ pub struct PlaybackPlan {
 }
 
 impl PlaybackPlan {
-    /// Whether the audio arrives as a separate stream.
+    /// Whether the audio arrives as a separate stream attached to a video
+    /// stream. An audio only plan is not split: its audio URL already is
+    /// the primary media, with nothing attached to it.
     pub fn is_split(&self) -> bool {
-        self.audio.is_some()
+        self.video.is_some() && self.audio.is_some()
     }
 
     /// Pixel dimensions of the video track, when known.

@@ -4711,9 +4711,17 @@ impl App {
             .apply_stream_request(merged_headers.as_ref(), merged_cookies.as_deref())
             .map_err(|error| error.to_string())?;
 
-        let request = match &plan.audio {
-            Some(audio) => LoadRequest::with_audio(plan.media_url.clone(), audio.url.clone()),
-            None => LoadRequest::new(plan.media_url.clone()),
+        // An audio only plan already carries its URL as the primary media;
+        // attaching the same URL again would load the file twice and hide
+        // the playing stream from the reported cache state.
+        let request = match (&plan.video, &plan.audio) {
+            (Some(_), Some(audio)) if can_unify_streams(plan, is_live) => {
+                LoadRequest::with_audio_unified(plan.media_url.clone(), audio.url.clone())
+            }
+            (Some(_), Some(audio)) => {
+                LoadRequest::with_audio(plan.media_url.clone(), audio.url.clone())
+            }
+            _ => LoadRequest::new(plan.media_url.clone()),
         };
         self.engine.load(&request).map_err(|error| error.to_string())
     }
@@ -4940,6 +4948,26 @@ fn scan_playlist_thumbnails(queue: &Queue, cache: &ThumbnailCache) -> usize {
         }
     }
     repaired
+}
+
+/// Whether a split plan's two streams may be joined behind one demuxer.
+///
+/// The EDL timeline reads whole files, so it only fits recorded media made
+/// of plain file downloads. Live streams never end and fragmented
+/// protocols (DASH segments, HLS playlists) are not whole files, so those
+/// keep the external audio file path that already streams them well.
+fn can_unify_streams(plan: &PlaybackPlan, is_live: bool) -> bool {
+    !is_live
+        && !is_fragmented_protocol(plan.video.as_ref().and_then(|video| video.protocol.as_deref()))
+        && !is_fragmented_protocol(plan.audio.as_ref().and_then(|audio| audio.protocol.as_deref()))
+}
+
+/// Whether a transport protocol delivers fragments instead of a whole file.
+fn is_fragmented_protocol(protocol: Option<&str>) -> bool {
+    protocol.is_some_and(|protocol| {
+        let protocol = protocol.to_ascii_lowercase();
+        protocol.contains("dash") || protocol.contains("m3u8") || protocol.contains("fragment")
+    })
 }
 
 /// Removes the media a previous source buffered.
@@ -5879,6 +5907,34 @@ mod tests {
             title: "Title".to_string(),
         };
         assert_eq!(selection_of(&plan), (None, None, Some("18".to_string())));
+    }
+
+    #[test]
+    fn only_recorded_file_downloads_may_be_unified() {
+        let mut split = PlaybackPlan {
+            media_url: "https://example.com/137.mp4".to_string(),
+            video: Some(video("137", Some(1080), false)),
+            audio: Some(audio("140")),
+            title: "Title".to_string(),
+        };
+        assert!(split.is_split());
+        assert!(can_unify_streams(&split, false), "recorded split files unify");
+        assert!(!can_unify_streams(&split, true), "live streams keep the external path");
+
+        split.video.as_mut().expect("video stream").protocol = Some("http_dash_segments".into());
+        assert!(!can_unify_streams(&split, false), "fragmented video cannot unify");
+
+        split.video.as_mut().expect("video stream").protocol = Some("https".into());
+        split.audio.as_mut().expect("audio stream").protocol = Some("m3u8_native".into());
+        assert!(!can_unify_streams(&split, false), "fragmented audio cannot unify");
+
+        let audio_only = PlaybackPlan {
+            media_url: "https://example.com/140.m4a".to_string(),
+            video: None,
+            audio: Some(audio("140")),
+            title: "Title".to_string(),
+        };
+        assert!(!audio_only.is_split(), "audio only carries its media as primary");
     }
 
     #[test]

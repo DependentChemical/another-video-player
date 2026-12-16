@@ -263,7 +263,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-core"
-version = "0.4.117"
+version = "0.4.118"
 dependencies = [
  "app-logging",
  "image",
@@ -4426,7 +4426,7 @@ checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
 
 [[package]]
 name = "media-model"
-version = "0.4.83"
+version = "0.4.84"
 dependencies = [
  "md5",
  "serde",
@@ -5617,7 +5617,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "playback-engine"
-version = "0.4.83"
+version = "0.4.84"
 dependencies = [
  "app-logging",
  "rsmpv",
@@ -6713,7 +6713,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.4.86"
+version = "0.4.87"
 dependencies = [
  "media-model",
  "regex",

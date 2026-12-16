@@ -37,6 +37,26 @@ const CACHE_SECONDS: &str = "1000000000";
 /// downloaded ranges stay seekable.
 const DEMUXER_MAX_BYTES: &str = "1024MiB";
 
+/// The low level stream byte buffer between the demuxer and the socket.
+///
+/// mpv's default is 128 KiB, so the demuxer issues many small reads and a
+/// latency bound link (a far away stream server) never saturates: every
+/// read waits a round trip before the next chunk is asked for. A few MiB
+/// lets the stream layer ask for large reads ahead, which mpv's own
+/// documentation names as the case where a bigger buffer helps (mp4 files
+/// moved by small back and forth seeks, slow network filesystems).
+const STREAM_BUFFER_SIZE: &str = "4MiB";
+
+/// The read buffer handed to libavformat.
+///
+/// Its default of 32 KiB makes the HTTP reader fetch in tiny pieces; a
+/// 1 MiB buffer turns the same downloads into large sequential reads,
+/// which is the single biggest throughput lever mpv exposes for one
+/// progressive file. There is no parallel range download knob: a direct
+/// file URL is one sequential byte stream per demuxer, so buffer size,
+/// not thread count, is what raises the fill rate.
+const DEMUXER_LAVF_BUFFERSIZE: &str = "1048576";
+
 /// How the player evens out perceived loudness between media.
 ///
 /// Different videos are mastered at different loudness, so the same volume
@@ -187,20 +207,58 @@ fn cookies_to_header(raw: &str) -> Option<String> {
 pub struct LoadRequest {
     /// The primary media URL. For a split stream this is the video only URL.
     pub media: String,
-    /// The URL of an audio stream that has to be attached separately.
+    /// The URL of an audio stream that has to be played together with the
+    /// primary media. For an audio only request the audio URL already is
+    /// the primary media, so this stays `None`.
     pub audio: Option<String>,
+    /// Whether the two URLs are joined into one demuxer instead of the
+    /// audio being attached as an external file.
+    ///
+    /// Two top level demuxers cache completely separately: each one gets
+    /// its own cache budget, its own reader thread fighting the other for
+    /// bandwidth, and its own pre-buffer gate, so whichever stream is
+    /// slower holds up the start while the faster one races far ahead.
+    /// Joining them through mpv's EDL timeline (`!new_stream`) puts both
+    /// sources behind a single demuxer with one unified cache that reads
+    /// the packets in timestamp order, which is how mpv's own `ytdl_hook`
+    /// merges split streams. It also makes the reported cache state
+    /// describe both streams at once.
+    pub unified: bool,
 }
 
 impl LoadRequest {
     /// A request for a single, self contained media URL.
     pub fn new(media: impl Into<String>) -> Self {
-        Self { media: media.into(), audio: None }
+        Self { media: media.into(), audio: None, unified: false }
     }
 
-    /// A request that attaches an extra audio stream.
+    /// A request that attaches an extra audio stream as an external file.
+    ///
+    /// Kept for media whose parts cannot go through the EDL timeline,
+    /// such as live streams with no fixed segment lengths.
     pub fn with_audio(media: impl Into<String>, audio: impl Into<String>) -> Self {
-        Self { media: media.into(), audio: Some(audio.into()) }
+        Self { media: media.into(), audio: Some(audio.into()), unified: false }
     }
+
+    /// A request that joins the video and audio URLs into one demuxer with
+    /// a unified cache, for recorded split streams.
+    pub fn with_audio_unified(media: impl Into<String>, audio: impl Into<String>) -> Self {
+        Self { media: media.into(), audio: Some(audio.into()), unified: true }
+    }
+}
+
+/// One EDL parameter value, guarded by its byte length.
+///
+/// The `%<bytes>%` form lets a value contain the EDL separators `,`, `;`
+/// and `=` literally, which signed stream URLs routinely do.
+fn edl_escape(value: &str) -> String {
+    format!("%{}%{}", value.len(), value)
+}
+
+/// The EDL URI that plays a video only URL and an audio only URL as one
+/// media whose tracks arrive at the same time, sharing one cache.
+fn split_edl_uri(video: &str, audio: &str) -> String {
+    format!("edl://!no_chapters;{};!new_stream;{};", edl_escape(video), edl_escape(audio))
 }
 
 /// Everything that can go wrong while talking to mpv.
@@ -318,6 +376,14 @@ impl Engine {
                 .set_property("cache-pause-initial", "yes")?
                 .set_property("demuxer-readahead-secs", pre_buffer.as_str())?
                 .set_property("cache-pause-wait", pre_buffer.as_str())?
+                // The demuxer runs in its own thread so it keeps filling the
+                // cache while the player decodes, and the stream layers on
+                // both sides of libavformat ask for large reads instead of
+                // many small ones; together they decide how fast a remote
+                // file buffers.
+                .set_property("demuxer-thread", "yes")?
+                .set_property("stream-buffer-size", STREAM_BUFFER_SIZE)?
+                .set_property("demuxer-lavf-buffersize", DEMUXER_LAVF_BUFFERSIZE)?
                 .build()?;
 
             // mpv does not deliver file lifecycle events until they are requested.
@@ -346,19 +412,32 @@ impl Engine {
 
     /// Opens a media, replacing whatever was playing before.
     ///
-    /// When the request carries a separate audio stream, it is attached with
-    /// mpv's per file `audio-file` option, which is how a video only stream
-    /// and an audio only stream are played together.
+    /// A unified request hands mpv one EDL URI joining both URLs behind a
+    /// single demuxer. Any other request carrying a separate audio stream
+    /// attaches it with mpv's per file `audio-file` option, which is how a
+    /// video only stream and an audio only stream are played together when
+    /// the timeline demuxer cannot be used.
     pub fn load(&self, request: &LoadRequest) -> Result<(), Error> {
+        let unified_audio = request
+            .unified
+            .then_some(request.audio.as_deref())
+            .flatten()
+            .filter(|audio| !audio.is_empty());
+        let media = match unified_audio {
+            Some(audio) => split_edl_uri(&request.media, audio),
+            None => request.media.clone(),
+        };
         // `loadfile` takes the per-file options as a map, which keeps an URL
         // that contains a comma from being split into two options. The `-1`
         // is the insertion index mpv requires before the options argument.
         let mut arguments = vec![
             rsmpv::Node::String("loadfile".into()),
-            rsmpv::Node::String(request.media.clone()),
+            rsmpv::Node::String(media),
             rsmpv::Node::String("replace".into()),
         ];
-        if let Some(audio) = &request.audio {
+        if unified_audio.is_none()
+            && let Some(audio) = &request.audio
+        {
             arguments.push(rsmpv::Node::Int64(-1));
             arguments.push(rsmpv::Node::Map(vec![(
                 "audio-file".to_string(),
@@ -366,8 +445,8 @@ impl Engine {
             )]));
         }
         app_logging::debug(format!(
-            "libmpv loadfile: media={} audio={:?}",
-            request.media, request.audio
+            "libmpv loadfile: media={} audio={:?} unified={}",
+            request.media, request.audio, request.unified
         ));
         self.core.command_node(&rsmpv::Node::Array(arguments)).logged("load a media")?;
         Ok(())
@@ -490,7 +569,10 @@ impl Engine {
     /// The spans of the media that are already downloaded into the cache.
     ///
     /// A media that is paused keeps filling this in until its end; a media
-    /// that was scrubbed may report several disjoint ranges. The caller can
+    /// that was scrubbed may report several disjoint ranges. When the media
+    /// carries its tracks in separate streams, the spans are clipped to
+    /// what the least buffered stream has fetched, so the result always
+    /// reflects the stream playback is actually waiting for. The caller can
     /// show them without ever distinguishing a full download from a seek.
     pub fn buffered_ranges(&self) -> Vec<BufferedRange> {
         let Ok(state) = self.core.get_property("demuxer-cache-state") else {
@@ -687,44 +769,118 @@ impl Engine {
     }
 }
 
-/// The spans mpv reports in its current demuxer cache state.
+/// The span every track type has buffered, from the `ts-per-stream` member
+/// of a demuxer cache state: the latest start any stream reports and the
+/// earliest end any stream reports.
+///
+/// mpv only publishes an entry for a stream type that already has packets,
+/// with its reader position and the end of its queue. Intersecting them
+/// gives the part of the media that is downloaded for *every* stream, audio
+/// included, which is the buffer the scrub bar can honestly show. Subtitle
+/// entries never gate playback, so they do not take part.
+fn least_buffered_span(state: &[(String, rsmpv::Node)]) -> Option<(f64, f64)> {
+    let Some(rsmpv::Node::Array(streams)) =
+        state.iter().find_map(|(key, value)| (key == "ts-per-stream").then_some(value))
+    else {
+        return None;
+    };
+    let mut span: Option<(f64, f64)> = None;
+    for stream in streams {
+        let rsmpv::Node::Map(fields) = stream else {
+            continue;
+        };
+        let mut kind = None;
+        let mut start = None;
+        let mut end = None;
+        for (key, value) in fields {
+            match (key.as_str(), value) {
+                ("type", rsmpv::Node::String(text)) => kind = Some(text.as_str()),
+                ("reader-pts", rsmpv::Node::Double(seconds)) if seconds.is_finite() => {
+                    start = Some(*seconds);
+                }
+                ("cache-end", rsmpv::Node::Double(seconds)) if seconds.is_finite() => {
+                    end = Some(*seconds);
+                }
+                _ => {}
+            }
+        }
+        if !matches!(kind, Some("video") | Some("audio")) {
+            continue;
+        }
+        let (Some(reader), Some(cache_end)) = (start, end) else {
+            continue;
+        };
+        if cache_end <= reader {
+            continue;
+        }
+        span = Some(match span {
+            Some((lo, hi)) => (lo.max(reader), hi.min(cache_end)),
+            None => (reader, cache_end),
+        });
+    }
+    span.filter(|(start, end)| end > start)
+}
+
+/// The spans mpv reports in its current demuxer cache state, clipped to the
+/// span the least buffered stream has fetched.
+///
+/// The seekable ranges stay the source of truth for disjoint spans created
+/// by seeking; the per-stream intersection only trims their edges, and
+/// stands in for them when mpv reports no seekable range for the stream
+/// that is actually playing (an audio only media, for instance).
 fn buffered_ranges_from_cache(state: &rsmpv::Node) -> Vec<BufferedRange> {
     let rsmpv::Node::Map(state) = state else {
         return Vec::new();
     };
-    let Some(rsmpv::Node::Array(ranges)) =
-        state.iter().find_map(|(key, value)| (key == "seekable-ranges").then_some(value))
-    else {
-        return Vec::new();
-    };
+    let ranges: Vec<BufferedRange> = state
+        .iter()
+        .find_map(|(key, value)| (key == "seekable-ranges").then_some(value))
+        .map(|value| match value {
+            rsmpv::Node::Array(ranges) => ranges
+                .iter()
+                .filter_map(|range| {
+                    let rsmpv::Node::Map(fields) = range else {
+                        return None;
+                    };
+                    let mut start = None;
+                    let mut end = None;
+                    for (key, value) in fields {
+                        let rsmpv::Node::Double(seconds) = value else {
+                            continue;
+                        };
+                        if !seconds.is_finite() {
+                            continue;
+                        }
+                        match key.as_str() {
+                            "start" => start = Some(*seconds),
+                            "end" => end = Some(*seconds),
+                            _ => {}
+                        }
+                    }
+                    match (start, end) {
+                        (Some(start), Some(end)) if end > start => {
+                            Some(BufferedRange { start, end })
+                        }
+                        _ => None,
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
 
-    ranges
+    let Some((floor, ceiling)) = least_buffered_span(state) else {
+        return ranges;
+    };
+    let clipped: Vec<BufferedRange> = ranges
         .iter()
         .filter_map(|range| {
-            let rsmpv::Node::Map(fields) = range else {
-                return None;
-            };
-            let mut start = None;
-            let mut end = None;
-            for (key, value) in fields {
-                let rsmpv::Node::Double(seconds) = value else {
-                    continue;
-                };
-                if !seconds.is_finite() {
-                    continue;
-                }
-                match key.as_str() {
-                    "start" => start = Some(*seconds),
-                    "end" => end = Some(*seconds),
-                    _ => {}
-                }
-            }
-            match (start, end) {
-                (Some(start), Some(end)) if end > start => Some(BufferedRange { start, end }),
-                _ => None,
-            }
+            let start = range.start.max(floor);
+            let end = range.end.min(ceiling);
+            (end > start).then_some(BufferedRange { start, end })
         })
-        .collect()
+        .collect();
+    if clipped.is_empty() { vec![BufferedRange { start: floor, end: ceiling }] } else { clipped }
 }
 
 #[cfg(test)]
@@ -831,6 +987,143 @@ mod tests {
             LoadRequest::with_audio("https://example.com/v.mp4", "https://example.com/a.m4a");
         assert_eq!(request.media, "https://example.com/v.mp4");
         assert_eq!(request.audio.as_deref(), Some("https://example.com/a.m4a"));
+        assert!(!request.unified);
+
+        let unified = LoadRequest::with_audio_unified(
+            "https://example.com/v.mp4",
+            "https://example.com/a.m4a",
+        );
+        assert_eq!(unified.media, "https://example.com/v.mp4");
+        assert_eq!(unified.audio.as_deref(), Some("https://example.com/a.m4a"));
+        assert!(unified.unified);
+
+        let single = LoadRequest::new("https://example.com/a.m4a");
+        assert_eq!(single.audio, None);
+        assert!(!single.unified);
+    }
+
+    #[test]
+    fn a_split_edl_uri_joins_both_urls_behind_one_demuxer() {
+        // Signed URLs carry commas, semicolons and equals signs; the length
+        // prefix keeps the EDL parser from reading them as separators.
+        let video = "https://example.com/v.mp4?a=1,b=2;c=3";
+        let audio = "https://example.com/a.m4a?x=9,y=8";
+        assert_eq!(
+            split_edl_uri(video, audio),
+            format!(
+                "edl://!no_chapters;%{}%{};!new_stream;%{}%{};",
+                video.len(),
+                video,
+                audio.len(),
+                audio
+            )
+        );
+    }
+
+    /// A cache state whose per stream spans differ, video ahead of audio.
+    fn cache_state_with_streams(
+        ranges: &[(f64, f64)],
+        streams: &[(&str, f64, f64)],
+    ) -> rsmpv::Node {
+        let mut fields = vec![(
+            "seekable-ranges".to_string(),
+            rsmpv::Node::Array(
+                ranges
+                    .iter()
+                    .map(|&(start, end)| {
+                        rsmpv::Node::Map(vec![
+                            ("start".to_string(), rsmpv::Node::Double(start)),
+                            ("end".to_string(), rsmpv::Node::Double(end)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        )];
+        fields.push((
+            "ts-per-stream".to_string(),
+            rsmpv::Node::Array(
+                streams
+                    .iter()
+                    .map(|&(kind, reader, end)| {
+                        rsmpv::Node::Map(vec![
+                            ("type".to_string(), rsmpv::Node::String(kind.to_string())),
+                            ("reader-pts".to_string(), rsmpv::Node::Double(reader)),
+                            ("cache-end".to_string(), rsmpv::Node::Double(end)),
+                            ("cache-duration".to_string(), rsmpv::Node::Double(end - reader)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+        rsmpv::Node::Map(fields)
+    }
+
+    #[test]
+    fn buffered_ranges_follow_the_least_buffered_stream() {
+        // The video stream has raced to 90s but audio only reached 30s, so
+        // nothing past 30s can be played back yet.
+        let cache =
+            cache_state_with_streams(&[(0.0, 90.0)], &[("video", 0.0, 90.0), ("audio", 0.0, 30.0)]);
+        assert_eq!(
+            buffered_ranges_from_cache(&cache),
+            vec![BufferedRange { start: 0.0, end: 30.0 }]
+        );
+
+        // The other way around: audio is complete, video is the laggard.
+        let cache =
+            cache_state_with_streams(&[(0.0, 90.0)], &[("video", 0.0, 40.0), ("audio", 0.0, 90.0)]);
+        assert_eq!(
+            buffered_ranges_from_cache(&cache),
+            vec![BufferedRange { start: 0.0, end: 40.0 }]
+        );
+    }
+
+    #[test]
+    fn buffered_ranges_intersect_every_stream_type() {
+        // A later stream reporting a later reader position lifts the floor,
+        // and a disjoint seek range keeps its own span inside the window.
+        let cache = cache_state_with_streams(
+            &[(0.0, 100.0), (200.0, 300.0)],
+            &[("video", 10.0, 250.0), ("audio", 20.0, 280.0)],
+        );
+        assert_eq!(
+            buffered_ranges_from_cache(&cache),
+            vec![
+                BufferedRange { start: 20.0, end: 100.0 },
+                BufferedRange { start: 200.0, end: 250.0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_audio_only_stream_reports_its_own_buffered_span() {
+        // No seekable ranges at all, as happens for the stream that is
+        // actually playing when the reported demuxer is not: the audio
+        // queue itself is the buffer the user can see.
+        let cache = cache_state_with_streams(&[], &[("audio", 0.0, 45.0)]);
+        assert_eq!(
+            buffered_ranges_from_cache(&cache),
+            vec![BufferedRange { start: 0.0, end: 45.0 }]
+        );
+
+        // A subtitle entry that lags behind must not shrink the span.
+        let cache = cache_state_with_streams(
+            &[(0.0, 60.0)],
+            &[("audio", 0.0, 60.0), ("subtitle", 0.0, 5.0)],
+        );
+        assert_eq!(
+            buffered_ranges_from_cache(&cache),
+            vec![BufferedRange { start: 0.0, end: 60.0 }]
+        );
+    }
+
+    #[test]
+    fn without_per_stream_state_the_seekable_ranges_stand() {
+        let cache = cache_state(&[(0.0, 30.0), (60.0, 90.0)]);
+        assert_eq!(
+            buffered_ranges_from_cache(&cache),
+            vec![BufferedRange { start: 0.0, end: 30.0 }, BufferedRange { start: 60.0, end: 90.0 },]
+        );
     }
 
     #[test]
@@ -868,5 +1161,93 @@ mod tests {
         assert_eq!(clamp_speed(-1.0), 0.0);
         assert_eq!(clamp_speed(1.0), 1.0);
         assert_eq!(clamp_speed(3.0), 2.0);
+    }
+
+    /// Loads a generated video only file and a generated audio only file as
+    /// one unified media and expects a duration and buffered spans.
+    ///
+    /// Needs a real libmpv and an `ffmpeg` on PATH to build the fixtures,
+    /// so it only runs on demand: `cargo test -p playback-engine -- --ignored`.
+    #[test]
+    #[ignore = "needs libmpv and ffmpeg; run with --ignored"]
+    fn a_unified_split_load_reports_duration_and_buffered_spans() {
+        let dir = std::env::temp_dir().join("flatline-playback-engine-tests").join("unified_split");
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        let video = dir.join("video_only.mp4");
+        let audio = dir.join("audio_only.m4a");
+        for args in [
+            vec![
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=4:size=128x96:rate=10",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                video.to_str().expect("utf8 path"),
+            ],
+            vec![
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4",
+                "-vn",
+                "-c:a",
+                "aac",
+                audio.to_str().expect("utf8 path"),
+            ],
+        ] {
+            let status = std::process::Command::new("ffmpeg")
+                .args(&args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("ffmpeg runs");
+            assert!(status.success(), "ffmpeg fixture generation failed");
+        }
+
+        let engine = Engine::new(cache_dir(), 1).expect("libmpv loads");
+        let request = LoadRequest::with_audio_unified(
+            video.to_str().expect("utf8 path"),
+            audio.to_str().expect("utf8 path"),
+        );
+        engine.load(&request).expect("unified load accepts");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while engine.duration() <= 0.0 && std::time::Instant::now() < deadline {
+            engine.poll_event();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(engine.duration() > 0.0, "unified media reports no duration");
+        let _ = engine.pause();
+        let buffered_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.buffered_ranges().is_empty() && std::time::Instant::now() < buffered_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!engine.buffered_ranges().is_empty(), "unified media buffers nothing");
+        let _ = engine.stop();
+
+        // The same audio file on its own is the primary media; its buffered
+        // span must be reported just like the video stream's.
+        engine
+            .load(&LoadRequest::new(audio.to_str().expect("utf8 path")))
+            .expect("audio load accepts");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while engine.duration() <= 0.0 && std::time::Instant::now() < deadline {
+            engine.poll_event();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(engine.duration() > 0.0, "audio only media reports no duration");
+        let _ = engine.pause();
+        let buffered_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.buffered_ranges().is_empty() && std::time::Instant::now() < buffered_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!engine.buffered_ranges().is_empty(), "audio only media buffers nothing");
+        let _ = engine.stop();
     }
 }
