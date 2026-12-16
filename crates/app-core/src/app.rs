@@ -3906,9 +3906,12 @@ impl App {
             return;
         }
         let was_live = self.is_live();
-        self.suppress_sponsorblock_at(target);
         match self.engine.seek(target) {
             Ok(()) => {
+                // Only a seek that actually landed may play a segment
+                // through; suppressing before it would also exempt a
+                // segment the playback merely drifts into later.
+                self.suppress_sponsorblock_at(target);
                 if !was_live {
                     match self.state.lock() {
                         Ok(mut state) => {
@@ -3950,9 +3953,9 @@ impl App {
         }
         if self.is_live() {
             let target = (self.engine.position() - amount).max(0.0);
-            self.suppress_sponsorblock_at(target);
-            if let Err(error) = self.engine.seek_relative(-amount) {
-                self.report(error.to_string());
+            match self.engine.seek_relative(-amount) {
+                Ok(()) => self.suppress_sponsorblock_at(target),
+                Err(error) => self.report(error.to_string()),
             }
             return;
         }
@@ -3968,9 +3971,9 @@ impl App {
             }
         };
         let target = (current_position - amount).max(0.0);
-        self.suppress_sponsorblock_at(target);
         match self.engine.seek_relative(-amount) {
             Ok(()) => {
+                self.suppress_sponsorblock_at(target);
                 match self.state.lock() {
                     Ok(mut state) => state.last_known_position = Some(target),
                     Err(poisoned) => poisoned.into_inner().last_known_position = Some(target),
@@ -4587,7 +4590,7 @@ impl App {
             // While the user-selected (or in-progress) range is playing, do not
             // auto-skip. Once playback leaves it, normal skip rules resume so a
             // later scrub back before the range will skip it again.
-            if position + 0.05 >= start && position < end - 0.05 {
+            if position_in_sponsor_range(position, start, end) {
                 return None;
             }
             state.sponsorblock_suppressed = None;
@@ -4595,18 +4598,16 @@ impl App {
 
         let range = ranges
             .iter()
-            .find(|range| position + 0.05 >= range.start && position < range.end - 0.05)
+            .find(|range| position_in_sponsor_range(position, range.start, range.end))
             .cloned()?;
 
-        // Skip to the merged range end in one seek. Wait until the target is
-        // within mpv's reported seekable range to avoid ignored/failed seeks
-        // (e.g. during startup or for segments starting at 0:00).
-        let desired = range.end.min((duration - 0.05).max(0.0));
-        let edge = self.engine.seekable_end()?;
-        if !edge.is_finite() || edge < desired - 0.05 {
-            return None;
-        }
-        let target = desired.min(edge).max(0.0);
+        // Skip to the merged range end in one seek. The target does not have
+        // to be buffered first: mpv's seekable ranges only describe what the
+        // cache already holds, while a seek to an unbuffered position of a
+        // seekable stream simply fetches from there. Gating the skip on the
+        // buffered edge deferred it until playback had already played
+        // through the segment whenever the download lagged behind it.
+        let target = sponsorblock_skip_target(range.end, duration);
         if !target.is_finite() || target <= position + 0.05 {
             return None;
         }
@@ -4648,6 +4649,11 @@ impl App {
     }
 
     /// Remembers a manually selected skip range so it can play once.
+    ///
+    /// This is the only exemption from auto-skipping, so callers must invoke
+    /// it solely after a manual seek (scrubber, keyboard, replay button)
+    /// succeeded. Natural playback crossing a segment start, the automatic
+    /// position restore, and a failed seek never suppress the skip.
     fn suppress_sponsorblock_at(&self, target: f64) {
         let mut state = self.state.lock().expect("the state is not poisoned");
         if state.is_live || state.sponsorblock_segments.is_empty() || !target.is_finite() {
@@ -4661,7 +4667,7 @@ impl App {
         });
         state.sponsorblock_suppressed = ranges
             .iter()
-            .find(|range| target + 0.05 >= range.start && target < range.end - 0.05)
+            .find(|range| position_in_sponsor_range(target, range.start, range.end))
             .map(|range| (range.start, range.end));
     }
 
@@ -4681,9 +4687,13 @@ impl App {
         // Every load belongs to a different media, and a cached packet from
         // the old source would be plain garbage to the new demuxer.
         clear_stream_buffer(&self.stream_buffer);
-        let pre_buffer_seconds = self.settings_snapshot().pre_buffer_seconds().0;
+        let settings = self.settings_snapshot();
+        let pre_buffer_seconds = settings.pre_buffer_seconds().0;
         self.engine
             .set_pre_buffer(pre_buffer_seconds, is_live)
+            .map_err(|error| error.to_string())?;
+        self.engine
+            .set_volume_normalization(engine_volume_normalization(settings.volume_normalization()))
             .map_err(|error| error.to_string())?;
 
         let (http_headers, cookies) = if let Some(video) = &plan.video {
@@ -5314,6 +5324,32 @@ fn format_bitrate(kilobits: u64) -> String {
     }
 }
 
+/// Translates the configured loudness mode into the player's own vocabulary.
+///
+/// The settings and player crates are siblings on the ladder, so the
+/// composition root is the one place that may know both spellings.
+fn engine_volume_normalization(
+    mode: settings::VolumeNormalization,
+) -> playback_engine::VolumeNormalization {
+    match mode {
+        settings::VolumeNormalization::Off => playback_engine::VolumeNormalization::Off,
+        settings::VolumeNormalization::Dynamic => playback_engine::VolumeNormalization::Dynamic,
+        settings::VolumeNormalization::Loudnorm => playback_engine::VolumeNormalization::Loudnorm,
+    }
+}
+
+/// Whether a position sits inside a skip range, with a small tolerance at
+/// both edges so float jitter around the boundary does not re-trigger it.
+fn position_in_sponsor_range(position: f64, start: f64, end: f64) -> bool {
+    position + 0.05 >= start && position < end - 0.05
+}
+
+/// The position a skip seek lands on: the range end, kept just inside the
+/// media so a segment running to the final frame still seeks somewhere.
+fn sponsorblock_skip_target(range_end: f64, duration: f64) -> f64 {
+    range_end.min((duration - 0.05).max(0.0)).max(0.0)
+}
+
 /// The label shown when a SponsorBlock category is skipped automatically.
 fn sponsorblock_skip_label(category: &str) -> &'static str {
     match category {
@@ -5678,6 +5714,25 @@ mod tests {
         assert_eq!(valid_scrubber_position(f64::NAN), None);
         assert_eq!(valid_scrubber_position(f64::INFINITY), None);
         assert_eq!(valid_scrubber_position(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn sponsor_range_membership_uses_edge_tolerance() {
+        assert!(position_in_sponsor_range(10.0, 10.0, 20.0));
+        assert!(position_in_sponsor_range(15.0, 10.0, 20.0));
+        assert!(position_in_sponsor_range(9.96, 10.0, 20.0));
+        assert!(!position_in_sponsor_range(9.5, 10.0, 20.0));
+        assert!(!position_in_sponsor_range(19.96, 10.0, 20.0));
+        assert!(!position_in_sponsor_range(25.0, 10.0, 20.0));
+    }
+
+    #[test]
+    fn sponsor_skip_target_is_the_range_end_inside_the_media() {
+        // The end is the target whether or not it is buffered yet; a seek
+        // to an unbuffered position of a seekable stream fetches from there.
+        assert_eq!(sponsorblock_skip_target(20.0, 100.0), 20.0);
+        assert_eq!(sponsorblock_skip_target(100.0, 100.0), 99.95);
+        assert_eq!(sponsorblock_skip_target(20.0, 0.0), 0.0);
     }
 
     #[test]

@@ -31,6 +31,33 @@ pub struct Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreBufferSeconds(pub u32);
 
+/// How strongly the player evens out perceived loudness between media.
+///
+/// `Dynamic` is the realtime normalizer meant for streamed media,
+/// `Loudnorm` targets a fixed integrated loudness, and `Off` leaves the
+/// audio untouched. The player crate owns the actual filters; this type
+/// only records the user's choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeNormalization {
+    /// No loudness processing.
+    Off,
+    /// Dynamically track loudness and ride the gain towards a constant level.
+    Dynamic,
+    /// Single-pass EBU R128 loudness targeting.
+    Loudnorm,
+}
+
+impl VolumeNormalization {
+    /// The setting value naming this mode.
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "no" => Self::Off,
+            "loudnorm" => Self::Loudnorm,
+            _ => Self::Dynamic,
+        }
+    }
+}
+
 /// A configuration or selection error.
 #[derive(Debug)]
 pub enum Error {
@@ -93,6 +120,26 @@ impl Settings {
             })
             .unwrap_or(10) as u32;
         PreBufferSeconds(seconds)
+    }
+
+    /// The configured volume normalization mode.
+    ///
+    /// An explicit `value` wins over `default`; anything unknown, blank or
+    /// missing falls back to `Dynamic`, the realtime mode that works on
+    /// streamed media without loudness tags.
+    pub fn volume_normalization(&self) -> VolumeNormalization {
+        let value = self
+            .document
+            .pointer("/Player-Settings/Volume-Normalization/value")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                self.document
+                    .pointer("/Player-Settings/Volume-Normalization/default")
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("Dynamic");
+        VolumeNormalization::parse(value)
     }
 
     /// The configured log threshold, as written in `settings.json`.
@@ -883,6 +930,25 @@ mod tests {
             rules[0].1,
             vec!["--extractor-args", "youtube:player_js_variant=tv", "--no-warnings"]
         );
+    }
+
+    #[test]
+    fn volume_normalization_uses_value_then_default_then_dynamic() {
+        let settings = Settings::from_json(
+            r#"{"Video-Settings":{},"Player-Settings":{"Volume-Normalization":{"default":"Off","value":"loudnorm"}}}"#,
+        )
+        .expect("settings parse");
+        assert_eq!(settings.volume_normalization(), VolumeNormalization::Loudnorm);
+
+        let settings = Settings::from_json(
+            r#"{"Video-Settings":{},"Player-Settings":{"Volume-Normalization":{"default":"Off","value":null}}}"#,
+        )
+        .expect("settings parse");
+        assert_eq!(settings.volume_normalization(), VolumeNormalization::Off);
+
+        let settings = Settings::from_json(r#"{"Video-Settings":{},"Player-Settings":{}}"#)
+            .expect("settings parse");
+        assert_eq!(settings.volume_normalization(), VolumeNormalization::Dynamic);
     }
 
     #[test]

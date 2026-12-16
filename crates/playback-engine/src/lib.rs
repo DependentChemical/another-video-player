@@ -37,6 +37,48 @@ const CACHE_SECONDS: &str = "1000000000";
 /// downloaded ranges stay seekable.
 const DEMUXER_MAX_BYTES: &str = "1024MiB";
 
+/// How the player evens out perceived loudness between media.
+///
+/// Different videos are mastered at different loudness, so the same volume
+/// slider position can be whisper-quiet on one and deafening on the next.
+/// Only a filter that measures the audio itself can fix that on streams:
+/// ReplayGain needs loudness tags the streams do not carry, and a measured
+/// two-pass `loudnorm` needs the whole file before playback can start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeNormalization {
+    /// No loudness processing; the audio plays untouched.
+    Off,
+    /// Realtime dynamic normalization (ffmpeg `dynaudnorm`).
+    ///
+    /// The gain is ridden smoothly towards a constant RMS level, which is
+    /// a loudness proxy, so quiet and loud videos settle at the same
+    /// perceived volume without clipping or flattening the dynamics
+    /// inside a video. `r=0.5` is the target RMS, `f=250`/`g=31` smooth
+    /// the gain over several seconds so scenes do not pump, `m=10` caps
+    /// the boost at +20 dB, `p=0.95` keeps peaks below clipping, and
+    /// `s=25` only prunes extreme peaks enough to let quiet media reach
+    /// the target.
+    Dynamic,
+    /// Single-pass EBU R128 loudness targeting (ffmpeg `loudnorm`).
+    ///
+    /// Targets -16 LUFS with a -1.5 dB true-peak ceiling. Without the
+    /// measured values of a first pass it reacts to short-term loudness,
+    /// so it can pump on dynamic material; it is offered for media whose
+    /// integrated loudness should sit at a broadcast reference.
+    Loudnorm,
+}
+
+impl VolumeNormalization {
+    /// The mpv `af` value implementing this mode, empty for `Off`.
+    pub fn filter(self) -> &'static str {
+        match self {
+            Self::Off => "",
+            Self::Dynamic => "lavfi=[dynaudnorm=f=250:g=31:p=0.95:m=10:r=0.5:s=25]",
+            Self::Loudnorm => "lavfi=[loudnorm=I=-16:TP=-1.5:LRA=11]",
+        }
+    }
+}
+
 /// How long a live stream buffers before playback starts or resumes.
 ///
 /// Kept within the UI's live-edge window so playback starts quickly while
@@ -468,6 +510,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Sets how perceived loudness is evened out between media.
+    ///
+    /// The filter chain is replaced wholesale, so turning normalization
+    /// off restores the untouched audio. It is applied on every load by
+    /// the caller, next to the pre-buffer settings.
+    pub fn set_volume_normalization(&self, mode: VolumeNormalization) -> Result<(), Error> {
+        self.core.set_property("af", mode.filter()).logged("set the volume normalization")?;
+        Ok(())
+    }
+
     /// Sets the playback speed, where `1.0` is the normal rate.
     ///
     /// The value is clamped to `0.0..=2.0`, the range the interface exposes.
@@ -779,6 +831,29 @@ mod tests {
             LoadRequest::with_audio("https://example.com/v.mp4", "https://example.com/a.m4a");
         assert_eq!(request.media, "https://example.com/v.mp4");
         assert_eq!(request.audio.as_deref(), Some("https://example.com/a.m4a"));
+    }
+
+    #[test]
+    fn normalization_modes_map_to_their_audio_filter() {
+        assert_eq!(VolumeNormalization::Off.filter(), "");
+        assert_eq!(
+            VolumeNormalization::Dynamic.filter(),
+            "lavfi=[dynaudnorm=f=250:g=31:p=0.95:m=10:r=0.5:s=25]"
+        );
+        assert_eq!(VolumeNormalization::Loudnorm.filter(), "lavfi=[loudnorm=I=-16:TP=-1.5:LRA=11]");
+    }
+
+    #[test]
+    fn a_new_engine_accepts_every_normalization_mode() {
+        // Creating an engine needs libmpv; skip the test when it is absent.
+        let Ok(engine) = Engine::new(cache_dir(), 10) else {
+            return;
+        };
+        for mode in
+            [VolumeNormalization::Dynamic, VolumeNormalization::Loudnorm, VolumeNormalization::Off]
+        {
+            assert!(engine.set_volume_normalization(mode).is_ok(), "{mode:?} rejected");
+        }
     }
 
     #[test]
