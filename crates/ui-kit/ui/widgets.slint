@@ -536,6 +536,10 @@ export component SeekBar inherits Rectangle {
     // The marked spans, such as SponsorBlock segments, as fractions of the track.
     in property <[SponsorSegment]> sponsor-segments: [];
     in property <bool> interactive: true;
+    // Whether hovering (or dragging) shows the timestamp at the pointer,
+    // the way mpv's OSC and VLC draw it above the bar. Only the seek bar
+    // enables it; the volume slider would show a meaningless time.
+    in property <bool> show-hover-time: false;
     callback moved(float);
     callback pointer-activity();
     callback drag-started();
@@ -552,6 +556,20 @@ export component SeekBar inherits Rectangle {
 
     // The width of the part of the slider that carries the track.
     private property <length> track-width: max(0px, root.width - 12px);
+
+    // The pointer position inside the slider, driving the hover tooltip.
+    private property <length> hover-x: 0px;
+    private property <bool> hover-visible: false;
+    private property <float> hover-seconds: root.maximum > 0 ? root.value-at(root.hover-x) : 0.0;
+    private property <float> hover-total: Math.round(root.hover-seconds);
+    private property <float> hover-hours: Math.floor(root.hover-total / 3600);
+    private property <float> hover-minutes: Math.floor((root.hover-total - root.hover-hours * 3600) / 60);
+    private property <float> hover-rest: root.hover-total - root.hover-hours * 3600 - root.hover-minutes * 60;
+    // The hovered timestamp, `m:ss` or `h:mm:ss` like the time text next to
+    // the bar, so both readings of the axis always look the same.
+    private property <string> hover-text: root.hover-hours > 0
+        ? root.hover-hours + ":" + root.two-digit(root.hover-minutes) + ":" + root.two-digit(root.hover-rest)
+        : root.hover-minutes + ":" + root.two-digit(root.hover-rest);
 
     track := Rectangle {
         x: 6px;
@@ -603,13 +621,55 @@ export component SeekBar inherits Rectangle {
         visible: root.interactive && root.maximum > 0;
     }
 
+    // The hover line drops from the tooltip to the track at the pointer's
+    // position, like mpv's OSC hover bar.
+    if root.hover-visible: Rectangle {
+        x: clamp(root.hover-x, 6px, 6px + root.track-width) - self.width / 2;
+        y: -6px;
+        width: 2px;
+        height: parent.height / 2 + 6px;
+        background: Theme.fg;
+        opacity: 0.8;
+    }
+
+    // The hovered timestamp follows the pointer along the bar, clamped so
+    // it never sticks out past either end, and floats above the bar over
+    // the video. It is a child of the bar, so the dialogs declared after
+    // the player controls in the window still draw above it.
+    if root.hover-visible: Rectangle {
+        x: clamp(root.hover-x - self.width / 2, 0px, root.width - self.width);
+        y: -self.height - 6px;
+        width: hover-label.preferred-width + 12px;
+        height: hover-label.preferred-height + 6px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.elevated;
+
+        hover-label := Text {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            text: root.hover-text;
+            color: Theme.fg;
+            font-size: 11px;
+        }
+    }
+
     area := TouchArea {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         enabled: root.interactive;
+        changed has-hover => {
+            root.hover-visible = self.has-hover && root.show-hover-time && root.maximum > 0;
+            if (self.has-hover) { root.hover-x = self.mouse-x; }
+        }
         pointer-event(event) => {
+            if (event.kind == PointerEventKind.move || event.kind == PointerEventKind.down || event.kind == PointerEventKind.up) {
+                root.hover-x = area.mouse-x;
+                root.hover-visible = root.show-hover-time && root.maximum > 0;
+            }
             if event.kind == PointerEventKind.move { root.pointer-activity(); }
             if (event.kind == PointerEventKind.down) {
                 root.moved(root.value-at(area.mouse-x));
@@ -621,6 +681,8 @@ export component SeekBar inherits Rectangle {
             }
         }
         moved => {
+            root.hover-x = self.mouse-x;
+            root.hover-visible = root.show-hover-time && root.maximum > 0;
             root.pointer-activity();
             root.moved(root.value-at(area.mouse-x));
         }
@@ -631,5 +693,10 @@ export component SeekBar inherits Rectangle {
         root.width <= 0px || root.maximum <= 0
             ? 0.0
             : clamp(((x - 6px) / max(1px, root.width - 12px)) * root.maximum, 0.0, root.maximum)
+    }
+
+    // A two-digit field for the hovered timestamp.
+    pure function two-digit(value: float) -> string {
+        value < 10 ? "0" + value : "" + value
     }
 }

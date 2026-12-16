@@ -74,6 +74,18 @@
       "default": 10,
       "value": null
     },
+    "Volume-Normalization": {
+      "display-name": "Volume Normalization",
+      "description": "Even out perceived loudness between videos so one volume setting fits every media. Dynamic tracks loudness over time (recommended for streaming), Loudnorm targets a fixed integrated loudness in a single pass (can pump), Off plays the audio untouched.",
+      "type": "select",
+      "options": [
+        "Dynamic",
+        "Loudnorm",
+        "Off"
+      ],
+      "default": "Dynamic",
+      "value": null
+    },
     "SponsorBlock": {
       "display-name": "SponsorBlock",
       "description": "Automatically skip labeled segments in YouTube videos",

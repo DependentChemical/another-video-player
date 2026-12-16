@@ -186,6 +186,7 @@ export component PlayerControls inherits Rectangle {
             seek := SeekBar {
                 horizontal-stretch: 1;
                 height: 18px;
+                show-hover-time: !root.live;
                 value: root.position;
                 maximum: root.duration;
                 buffered-ranges: root.buffered-ranges;

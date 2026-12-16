@@ -263,7 +263,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-core"
-version = "0.4.116"
+version = "0.4.117"
 dependencies = [
  "app-logging",
  "image",
@@ -5617,7 +5617,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "playback-engine"
-version = "0.4.82"
+version = "0.4.83"
 dependencies = [
  "app-logging",
  "rsmpv",
@@ -6713,7 +6713,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.4.85"
+version = "0.4.86"
 dependencies = [
  "media-model",
  "regex",
@@ -8248,7 +8248,7 @@ dependencies = [
 
 [[package]]
 name = "ui-kit"
-version = "0.4.100"
+version = "0.4.101"
 dependencies = [
  "arboard",
  "chrono",
