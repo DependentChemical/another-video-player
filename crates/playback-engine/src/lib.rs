@@ -769,37 +769,29 @@ impl Engine {
     }
 }
 
-/// The span every track type has buffered, from the `ts-per-stream` member
-/// of a demuxer cache state: the latest start any stream reports and the
-/// earliest end any stream reports.
+/// The earliest cache-end across video and audio streams.
 ///
-/// mpv only publishes an entry for a stream type that already has packets,
-/// with its reader position and the end of its queue. Intersecting them
-/// gives the part of the media that is downloaded for *every* stream, audio
-/// included, which is the buffer the scrub bar can honestly show. Subtitle
-/// entries never gate playback, so they do not take part.
-fn least_buffered_span(state: &[(String, rsmpv::Node)]) -> Option<(f64, f64)> {
+/// This is the ceiling of what can be played back: no stream can be
+/// consumed past its own cache-end, so the least buffered stream limits
+/// the overall buffered range. Subtitle entries never gate playback.
+fn least_buffered_ceiling(state: &[(String, rsmpv::Node)]) -> Option<f64> {
     let Some(rsmpv::Node::Array(streams)) =
         state.iter().find_map(|(key, value)| (key == "ts-per-stream").then_some(value))
     else {
         return None;
     };
-    let mut span: Option<(f64, f64)> = None;
+    let mut ceiling: Option<f64> = None;
     for stream in streams {
         let rsmpv::Node::Map(fields) = stream else {
             continue;
         };
         let mut kind = None;
-        let mut start = None;
-        let mut end = None;
+        let mut cache_end = None;
         for (key, value) in fields {
             match (key.as_str(), value) {
                 ("type", rsmpv::Node::String(text)) => kind = Some(text.as_str()),
-                ("reader-pts", rsmpv::Node::Double(seconds)) if seconds.is_finite() => {
-                    start = Some(*seconds);
-                }
                 ("cache-end", rsmpv::Node::Double(seconds)) if seconds.is_finite() => {
-                    end = Some(*seconds);
+                    cache_end = Some(*seconds);
                 }
                 _ => {}
             }
@@ -807,27 +799,23 @@ fn least_buffered_span(state: &[(String, rsmpv::Node)]) -> Option<(f64, f64)> {
         if !matches!(kind, Some("video") | Some("audio")) {
             continue;
         }
-        let (Some(reader), Some(cache_end)) = (start, end) else {
-            continue;
-        };
-        if cache_end <= reader {
-            continue;
+        if let Some(end) = cache_end {
+            ceiling = Some(match ceiling {
+                Some(current) => current.min(end),
+                None => end,
+            });
         }
-        span = Some(match span {
-            Some((lo, hi)) => (lo.max(reader), hi.min(cache_end)),
-            None => (reader, cache_end),
-        });
     }
-    span.filter(|(start, end)| end > start)
+    ceiling
 }
 
 /// The spans mpv reports in its current demuxer cache state, clipped to the
-/// span the least buffered stream has fetched.
+/// ceiling of the least buffered stream.
 ///
-/// The seekable ranges stay the source of truth for disjoint spans created
-/// by seeking; the per-stream intersection only trims their edges, and
-/// stands in for them when mpv reports no seekable range for the stream
-/// that is actually playing (an audio only media, for instance).
+/// The seekable ranges are the source of truth for disjoint spans created
+/// by seeking; the per-stream ceiling only trims the end edge, and stands
+/// in for them when mpv reports no seekable range for the stream that is
+/// actually playing (an audio only media, for instance).
 fn buffered_ranges_from_cache(state: &rsmpv::Node) -> Vec<BufferedRange> {
     let rsmpv::Node::Map(state) = state else {
         return Vec::new();
@@ -869,18 +857,36 @@ fn buffered_ranges_from_cache(state: &rsmpv::Node) -> Vec<BufferedRange> {
         })
         .unwrap_or_default();
 
-    let Some((floor, ceiling)) = least_buffered_span(state) else {
-        return ranges;
-    };
-    let clipped: Vec<BufferedRange> = ranges
-        .iter()
-        .filter_map(|range| {
-            let start = range.start.max(floor);
-            let end = range.end.min(ceiling);
-            (end > start).then_some(BufferedRange { start, end })
-        })
-        .collect();
-    if clipped.is_empty() { vec![BufferedRange { start: floor, end: ceiling }] } else { clipped }
+    let ceiling = least_buffered_ceiling(state);
+
+    if ranges.is_empty() {
+        // Audio-only fallback: no seekable-ranges reported by mpv.
+        // Use floor = 0.0 (progressive download assumption) and ceiling from per-stream data.
+        if let Some(ceiling) = ceiling {
+            return vec![BufferedRange { start: 0.0, end: ceiling }];
+        }
+        return Vec::new();
+    }
+
+    let floor = ranges.first().map(|r| r.start).unwrap_or(0.0);
+
+    if let Some(ceiling) = ceiling {
+        let clipped: Vec<BufferedRange> = ranges
+            .iter()
+            .filter_map(|range| {
+                let start = range.start.max(floor);
+                let end = range.end.min(ceiling);
+                (end > start).then_some(BufferedRange { start, end })
+            })
+            .collect();
+        if clipped.is_empty() {
+            vec![BufferedRange { start: floor, end: ceiling }]
+        } else {
+            clipped
+        }
+    } else {
+        ranges
+    }
 }
 
 #[cfg(test)]
@@ -1061,7 +1067,8 @@ mod tests {
     #[test]
     fn buffered_ranges_follow_the_least_buffered_stream() {
         // The video stream has raced to 90s but audio only reached 30s, so
-        // nothing past 30s can be played back yet.
+        // nothing past 30s can be played back yet. The buffered start is 0.0
+        // (seekable-ranges floor), not the reader-pts.
         let cache =
             cache_state_with_streams(&[(0.0, 90.0)], &[("video", 0.0, 90.0), ("audio", 0.0, 30.0)]);
         assert_eq!(
@@ -1080,8 +1087,9 @@ mod tests {
 
     #[test]
     fn buffered_ranges_intersect_every_stream_type() {
-        // A later stream reporting a later reader position lifts the floor,
-        // and a disjoint seek range keeps its own span inside the window.
+        // The seekable ranges are the source of truth for disjoint spans.
+        // The per-stream ceiling (min cache-end) trims the end edge only.
+        // Floor is the first seekable range start (0.0), not reader-pts.
         let cache = cache_state_with_streams(
             &[(0.0, 100.0), (200.0, 300.0)],
             &[("video", 10.0, 250.0), ("audio", 20.0, 280.0)],
@@ -1089,7 +1097,7 @@ mod tests {
         assert_eq!(
             buffered_ranges_from_cache(&cache),
             vec![
-                BufferedRange { start: 20.0, end: 100.0 },
+                BufferedRange { start: 0.0, end: 100.0 },
                 BufferedRange { start: 200.0, end: 250.0 },
             ]
         );
